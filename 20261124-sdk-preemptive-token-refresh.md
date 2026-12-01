@@ -417,11 +417,39 @@ The SDK counts every successful token exchange, in the foreground or in the back
 ## Where the changes land
 
 1. `sdk-generator` gets the default values as shared constants, and the README section that documents the three new settings (`tokenRefreshRatio`, `tokenRefreshJitterRatio` and `tokenRefreshCutoffInSec`, described under [The settings](#the-settings)).
-2. The token logic is written by hand in each of the five SDK repositories, with one pull request per SDK. Every SDK tests the same list of scenarios with a controlled clock.
+2. The token logic is written by hand in each of the five SDK repositories, with one pull request per SDK. Every SDK tests the scenarios listed under [Test scenarios](#test-scenarios) with a controlled clock.
 3. The Spring Boot starter gets the three matching properties (`token-refresh-ratio`, `token-refresh-jitter-ratio` and `token-refresh-cutoff-in-sec`) once the Java SDK release is out.
 4. The CLI and the Terraform provider pick up the new behaviour with the default settings when they update `go-sdk`.
 
 In the Java SDK, credentials can also be passed with a single request, so one client can see several credentials objects. The SDK stores a separate token for each distinct combination of client ID, client secret, issuer, audience and scopes, and refreshes each token on its own. Each of those tokens has its own lock and its own running exchange. Where the pseudocode and the concurrency rules say "per client", in Java they apply per token, so a call never waits on an exchange that was started for different credentials. The ratio, jitter and cutoff settings are not part of that combination. If two credentials objects differ only in those three settings, they share one token, and it is refreshed with the settings of whichever was used first. Making the settings part of the combination would mean two tokens for the same identity. The Java README will document this.
+
+## Test scenarios
+
+Every SDK covers these with a clock the test controls.
+
+1. Before the refresh point, calls use the cached token and make no token request.
+2. At the refresh point, the call returns at once with the current token and one background exchange starts. Later calls use the new token.
+3. The refresh point is sampled once per token and lies inside the jitter range.
+4. A background refresh fails while the token is valid. No call fails, and the next attempt is at half the remaining time.
+5. After a failed refresh, no retry starts inside the cutoff, and calls keep using the token until it expires.
+6. With no token or an expired one, the call waits. If the exchange fails, the call gets the authentication error and the next call starts a new exchange.
+7. Many concurrent calls at the refresh point make one token request.
+8. Many concurrent calls with no token make one token request and share its result or its error.
+9. One waiting call is cancelled. The others still get the token.
+10. A token request that never answers times out, and the next call can start a new exchange.
+11. A `401` discards the token, a new one is fetched and the request is resent once.
+12. A second `401` discards the new token and is returned. Nothing is sent a third time.
+13. Parallel `401` responses for one token cause one exchange and do not discard a newer token.
+14. A call whose new token is rejected does not receive that same token again.
+15. A `403` keeps the token.
+16. A ratio below `0.5` or above `0.9` is rejected, and so is a ratio that is not a number.
+17. A jitter ratio below `0` or above `0.4` is rejected, and so is one that is not a number.
+18. A cutoff below `0` is rejected. In JS and Python, where the type allows it, so is a cutoff that is not a whole number.
+19. The values at the ends of each range are accepted. These are a ratio of `0.5` and of `0.9`, a jitter ratio of `0` and of `0.4`, and a cutoff of `0`.
+20. A setting that is left out uses its default, and leaving out the whole group uses all three defaults.
+21. A ratio and a jitter ratio that add up to more than `0.9` are accepted, and the refresh point never passes `0.9` of the lifetime.
+22. An invalid value fails when the client is created, with the error that SDK uses for an invalid configuration value. In Java, an invalid value in credentials passed with a single request fails that request.
+23. A failed background refresh raises nothing in the application, and the process can exit without closing the client.
 
 # Migration
 [migration]: #migration
