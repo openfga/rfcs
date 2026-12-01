@@ -5,7 +5,7 @@
 - Author(s): [@cluelessno1](https://github.com/cluelessno1)
 - Status: Draft <!-- Acceptable values: Draft, Approved, On Hold, Superseded -->
 - RFC Pull Request: https://github.com/openfga/rfcs/pull/42
-- Relevant Issues: [openfga/java-sdk#388](https://github.com/openfga/java-sdk/issues/388), [openfga/java-sdk#389](https://github.com/openfga/java-sdk/pull/389)
+- Relevant Issues: [openfga/java-sdk#388](https://github.com/openfga/java-sdk/issues/388), [openfga/java-sdk#389](https://github.com/openfga/java-sdk/pull/389), [openfga/openfga#3435](https://github.com/openfga/openfga/issues/3435)
 - Supersedes: N/A
 
 # Summary
@@ -18,7 +18,7 @@ The JS, Go, Python, Java and .NET SDKs would all change in the same way:
 - The SDK starts replacing a token at a configurable fraction of its lifetime (default `0.8`, plus jitter). An API call starts this refresh but does not wait for it.
 - If a refresh fails, the SDK keeps using the current token until it expires, and tries again at half the remaining time.
 - Concurrent calls share a single token request.
-- On a `401` from OpenFGA, the SDK discards the token, gets a new one and resends the request once.
+- When a `401` says that the token was rejected, the SDK discards the token, gets a new one and resends the request once.
 
 The client-credentials configuration gets three optional settings, in one group. Existing applications need no code change.
 
@@ -147,9 +147,9 @@ If that refresh fails, 30 to 60 seconds are left. Half of that is inside the 60-
 
 ## Example 3: a token that OpenFGA rejects
 
-A token can be rejected before the SDK considers it expired, for example when the issuer revokes the token or its signing key, or when the server reaches the token's expiry slightly before the SDK does. OpenFGA answers `401`. The SDK discards that token, gets a new one and resends the request once. The caller sees the result of the second attempt.
+A token can be rejected before the SDK considers it expired, for example when the issuer revokes the token or its signing key, or when the server reaches the token's expiry slightly before the SDK does. OpenFGA answers `401` with the error code `invalid_claims`. The SDK discards that token, gets a new one and resends the request once. The caller sees the result of the second attempt.
 
-A `403` is handled as it is today. It means the token is valid but is not allowed to make that request, so a new token would not help. The SDK returns the error and keeps the token.
+A `403` is handled as it is today. It means the token is valid but is not allowed to make that request, so a new token would not help. The SDK returns the error and keeps the token. A `401` that does not say the token was rejected is handled the same way. [Handling a 401](#handling-a-401) lists which `401` responses count.
 
 ## Runway by token lifetime
 
@@ -207,9 +207,9 @@ flowchart TD
     got -- "Yes" --> send
     got -- "No" --> authErr(["Return the authentication error"])
     send --> resp{"OpenFGA response?"}
-    resp -- "401, first time for this call" --> discard["Discard the rejected token"]
+    resp -- "Token rejected, first time for this call" --> discard["Discard the rejected token"]
     discard --> state
-    resp -- "401 again" --> err401(["Discard that token too. Return the 401 error"])
+    resp -- "Token rejected again" --> err401(["Discard that token too. Return the 401 error"])
     resp -- "Anything else" --> done(["Return the response or error"])
 ```
 
@@ -340,19 +340,31 @@ backOff():
 sendToOpenFGA(request):
     used     = getAccessToken()
     response = send(request, used)                  // existing retries for 429 and 5xx unchanged
-    if response.status != 401:
-        return response
+    if not tokenRejected(response):
+        return response                             // includes any other 401
 
-    // OpenFGA rejected the token. Discard it, then get a new one.
+    // The token was rejected. Discard it, then get a new one.
     // The call waits for the token exchange (Case 3). If the exchange fails,
     // the call ends here with that authentication error.
     // If another call has already stored a new token, that token is used (Case 1).
     discardToken(used)
     used     = getAccessToken()
     response = send(request, used)                  // sent a second time, once
-    if response.status == 401:
+    if tokenRejected(response):
         discardToken(used)                          // the new token was rejected too
-    return response                                 // a second 401 goes to the caller
+    return response                                 // a second rejection goes to the caller
+
+// True only for a 401 that says the token itself was rejected.
+// A 401 for any other reason keeps the token and goes to the caller.
+tokenRejected(response):
+    if response.status != 401:
+        return false
+    // OpenFGA's error codes for a token it does not accept. Its other 401 codes
+    // (forbidden, bearer_token_missing, unauthenticated) keep the token.
+    if response.body.code is invalid_claims or one of the auth_failed_invalid_* codes:
+        return true
+    // The RFC 6750 signal, which a gateway that checks the token may send.
+    return response has a WWW-Authenticate Bearer header with error="invalid_token"
 
 discardToken(used):
     with lock:
@@ -368,8 +380,8 @@ discardToken(used):
 | A background refresh fails, and half the remaining time leaves more than the cutoff | Keeps using the current token and tries again at half the remaining time. No API call is affected. |
 | A background refresh fails, and half the remaining time leaves the cutoff or less | Keeps using the current token until it expires. It makes no further background attempt for that token. |
 | The token exchange fails in Case 3 | Every call waiting on that exchange fails with the SDK's authentication error, as today. The next call starts a new exchange. |
-| OpenFGA returns `401` | Discards the token that was sent, waits for a new one and resends the request once. If the token exchange fails, the call returns the authentication error. If the resent request also gets `401`, the SDK discards the new token too and returns the `401` error. |
-| OpenFGA returns `403` or any other error | Keeps the token and handles the error as today. |
+| A `401` says the token was rejected | Discards the token that was sent, waits for a new one and resends the request once. If the token exchange fails, the call returns the authentication error. If the resent request is rejected in the same way, the SDK discards the new token too and returns the `401` error. |
+| Any other `401`, a `403` or any other error | Keeps the token and handles the error as today. |
 | A setting is outside its accepted values | Client creation fails with a validation error. In Java, credentials passed with a single request are checked when that request is made, and the request fails. |
 
 ## Concurrency rules
@@ -407,11 +419,16 @@ Only Python's async client changes its `close()`. There the refresh is an `async
 
 The OAuth specifications allow for this. A server may expire a token early, so a client must not expect a token to stay valid for its whole lifetime ([draft 17 of OAuth 2.1, section 3.2.3](https://datatracker.ietf.org/doc/html/draft-ietf-oauth-v2-1-17#section-3.2.3)). When a token is then rejected as invalid, [RFC 6750, section 3.1](https://datatracker.ietf.org/doc/html/rfc6750#section-3.1) lets the client request a new access token and retry the request.
 
-- This applies only to client credentials, and only to `401`. A `403` never discards the token.
+- This applies only to client credentials, and only to a `401` that says the token was rejected. Two signals count.
+  - The response body carries one of OpenFGA's error codes for a token it does not accept. Servers from v1.8.1 on send `invalid_claims` for every such token. Older servers send `auth_failed_invalid_bearer_token`, `auth_failed_invalid_issuer`, `auth_failed_invalid_audience` or `auth_failed_invalid_subject`.
+  - The response has a `WWW-Authenticate` header with the `Bearer` scheme and `error="invalid_token"`. That is the signal [RFC 6750, section 3.1](https://datatracker.ietf.org/doc/html/rfc6750#section-3.1) defines. OpenFGA does not send it, but a gateway that checks the token in front of OpenFGA may.
+- Any other `401` keeps the token and is returned as it is today, and so is a `403`. A new token would not help there.
+  - OpenFGA sends three other error codes with a `401`, and none of them starts this path. `bearer_token_missing` means the request arrived without a token. `unauthenticated` means a pre-shared key did not match. `forbidden` means access control denied the call. The API documents `403` for that last case, and a server without the fix for [openfga/openfga#3435](https://github.com/openfga/openfga/issues/3435) answers `401`.
+  - A gateway in front of OpenFGA can answer `401` for a reason of its own, such as a missing API key. Such a response has neither signal.
 - The SDK discards the cached token only if it is still the token that was sent with the rejected request. If another call has already replaced it, the SDK keeps the new token, so parallel `401` responses cannot throw away a token that was just fetched.
 - The call is then in Case 3, so it waits for the shared token exchange. If another call has already stored a new token, the call is in Case 1 instead and uses that token without waiting.
 - If that token exchange fails, the call returns the SDK's authentication error and does not resend the request.
-- Otherwise the SDK resends the request once. If the resent request also gets `401`, the SDK discards the new token as well and returns the `401` error. A request is never resent twice. This resend is separate from the SDK's retries for `429` and `5xx`. It does not count against the retry limit (`maxRetry`), and it also happens when that limit is `0`. The first send and the resend each keep their own retries, so one API call sends at most `2 x (maxRetry + 1)` requests to OpenFGA.
+- Otherwise the SDK resends the request once. If the resent request is rejected in the same way, the SDK discards the new token as well and returns the `401` error. A request is never resent twice. This resend is separate from the SDK's retries for `429` and `5xx`. It does not count against the retry limit (`maxRetry`), and it also happens when that limit is `0`. The first send and the resend each keep their own retries, so one API call sends at most `2 x (maxRetry + 1)` requests to OpenFGA.
 - Resending is safe for writes as well as reads, because OpenFGA authenticates a request before it runs it. A request answered with `401` was not executed.
 - Whether a call that started in Case 3 should use this path at all is an [unresolved question](#unresolved-questions).
 
@@ -442,11 +459,11 @@ Every SDK covers these with a clock the test controls.
 8. Many concurrent calls with no token make one token request and share its result or its error.
 9. One waiting call is cancelled. The others still get the token.
 10. A token request that never answers times out, and the next call can start a new exchange.
-11. A `401` discards the token, a new one is fetched and the request is resent once.
-12. A second `401` discards the new token and is returned. Nothing is sent a third time.
-13. Parallel `401` responses for one token cause one exchange and do not discard a newer token.
+11. On a `401` that says the token was rejected, the token is discarded, a new one is fetched and the request is resent once. Each signal is tested, an OpenFGA error code such as `invalid_claims` and the `WWW-Authenticate` header with `invalid_token`.
+12. A second rejection discards the new token and is returned. Nothing is sent a third time.
+13. Parallel rejections of one token cause one exchange and do not discard a newer token.
 14. A call whose new token is rejected does not receive that same token again.
-15. A `403` keeps the token.
+15. A `403` keeps the token, and so does a `401` with neither signal. That covers a `401` with the code `forbidden`, `bearer_token_missing` or `unauthenticated`, and a `401` with no body. No token request is made and nothing is resent.
 16. A ratio below `0.5` or above `0.9` is rejected, and so is a ratio that is not a number.
 17. A jitter ratio below `0` or above `0.4` is rejected, and so is one that is not a number.
 18. A cutoff below `0` is rejected. In JS and Python, where the type allows it, so is a cutoff that is not a whole number.
@@ -465,7 +482,7 @@ The refresh itself is not a breaking change. It changes or removes no public API
 
 - Tokens are requested at 80 to 90% of the lifetime instead of 5 to 10 minutes before expiry (10 seconds in Go). For a 24-hour token that is about 35 requests a month per always-on instance instead of about 30. For a token of 5 minutes or less, JS, Python, Java and .NET make one request per 80 to 90% of a lifetime instead of one per API call.
 - A failed token exchange no longer fails an API call while the current token is valid.
-- A `401` is retried once with a new token.
+- A `401` that says the token was rejected is retried once with a new token.
 
 ## Fixes that come with the rewrite of the token code
 
@@ -487,7 +504,8 @@ The SDKs no longer use `TokenExpiryThresholdBufferInSec` and `TokenExpiryJitterI
 - A token used until it expires can be rejected in its last moments. The SDK's expiry is slightly later than the server's (see [Token state](#token-state)), and OpenFGA allows no leeway when it checks a token's expiry. A call sent in that gap gets `401`. The SDK then fetches a new token and resends the request, so the call succeeds, but the server has recorded a `401`. This happens only when the token was not replaced before it expired, because a refresh failed or because no call arrived after the refresh point. Today the SDKs avoid it by treating a token as expired early, by 10 seconds in Go and by at least 5 minutes in the others.
 - The second attempt is slow on long-lived tokens. After a failed refresh, the next attempt comes at half the remaining time. For a 24-hour token at the default ratio that is 1.2 to 2.4 hours later, even if the token endpoint recovers after a minute. The current token stays valid throughout, so API calls are not affected.
 - No caller sees a failed background refresh. Today a failed token request fails an API call. With this change it does not, so a wrong secret or an unreachable issuer can go unnoticed until the token expires.
-- A `401` that persists costs more than it does today. If OpenFGA keeps answering `401` even with a new token, for example because the audience is wrong, the first failing call discards its token, gets a new one, resends the request and discards that token too. Every later failing call then starts with no token (Case 3), so it makes two token requests and sends the request twice. Today such a call makes no token request and sends the request once. Concurrent calls still share token requests. Whether a call that starts in Case 3 should use the `401` path at all is an [unresolved question](#unresolved-questions).
+- A rejection that persists costs more than it does today. If OpenFGA keeps rejecting the token even when it is new, for example because the audience is wrong, the first failing call discards its token, gets a new one, resends the request and discards that token too. Every later failing call then starts with no token (Case 3), so it makes two token requests and sends the request twice. Today such a call makes no token request and sends the request once. Concurrent calls still share token requests. Whether a call that starts in Case 3 should use the `401` path at all is an [unresolved question](#unresolved-questions).
+- A rejection that carries neither signal is not recovered. If a gateway or another service in front of OpenFGA checks the token itself and answers `401` in its own format, without the `WWW-Authenticate` header, the SDK cannot tell that the token was rejected. It returns the error and keeps the token, as it does today, until the token reaches its refresh point.
 - Two valid tokens exist for longer. Getting a new token does not cancel the old one: the server accepts the old token until its own expiry. Today the SDK replaces a 24-hour token 5 to 10 minutes before it expires (10 seconds in Go), so both tokens are accepted for at most 10 minutes. With the default ratio it replaces the token after 19.2 to 21.6 hours, so both are accepted for 2.4 to 4.8 hours. No token lives longer than before. What changes is that a token the SDK has stopped using stays accepted for hours, which matters if that token has leaked, for example into a log.
 - An idle client does not refresh. If no API call arrives between the refresh point and expiry, the next call waits for a token exchange, as a first call does today.
 - An issuer that returns the same token again gives no runway. Some token endpoints, and caches in front of them, answer a token request with the token they issued earlier and the time it has left. The SDK stores that token again and sets the next refresh point inside the time that is left. With the defaults, a 24-hour token then costs 6 or 7 extra token requests, the last of them seconds apart. If the endpoint keeps returning the same token, it is replaced only when it expires, so the next call waits. No API call fails. Today JS, Python, Java and .NET request a token on every API call once such a token is inside the buffer.
@@ -503,6 +521,7 @@ The SDKs no longer use `TokenExpiryThresholdBufferInSec` and `TokenExpiryJitterI
 - Reading the expiry from the token's `exp` claim would remove the small difference between the SDK's expiry and the issuer's. Access tokens are opaque to clients ([RFC 6749, section 1.4](https://datatracker.ietf.org/doc/html/rfc6749#section-1.4)): only the API they are sent to should read them. The SDKs therefore use only `expires_in`.
 - A monotonic clock, which only counts elapsed time, would ignore corrections to the machine's clock, but on some systems it stops while the machine is asleep, so an expired token could look valid afterwards. [`golang.org/x/oauth2`](https://github.com/golang/oauth2/commit/00dc70155e4c968f5afa403a799926838a4aa28f) compares expiry on the wall clock for that reason. Using a monotonic clock in only some of the SDKs would make them differ for no benefit, and with UTC only Python and .NET, which use local time today, have to change.
 - Three separate settings next to the client ID and secret were the first draft. One group keeps them together, gives a later refresh setting a place, and matches the way JS, Go and Python group their retry settings.
+- Treating every `401` as a rejected token was the first draft, and some client libraries do that, for example [google-auth for Python](https://github.com/googleapis/google-auth-library-python/blob/v2.48.0/google/auth/transport/__init__.py#L41-L46). With OpenFGA it would discard good tokens. A gateway can answer `401` for its own checks, and servers without the fix for [openfga/openfga#3435](https://github.com/openfga/openfga/issues/3435) answer `401` for a permission denial. Each such call would cost up to two token requests.
 - Putting the settings on the client, or accepting them per request, was also considered. The settings only apply to client credentials, so they sit on that configuration object. A token is shared by every request made with the same credentials, so a per-request value would have no clear meaning.
 - Doing nothing means a token endpoint outage keeps failing API calls while a valid token sits unused, and JS, Python, Java and .NET keep requesting a new token on every call when tokens live 5 minutes or less.
 
