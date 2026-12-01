@@ -20,7 +20,7 @@ The JS, Go, Python, Java and .NET SDKs would all change in the same way:
 - Concurrent calls share a single token request.
 - On a `401` from OpenFGA, the SDK discards the token, gets a new one and resends the request once.
 
-The client-credentials configuration gets three optional settings. Existing applications need no code change.
+The client-credentials configuration gets three optional settings, in one group. Existing applications need no code change.
 
 # Definitions
 [definitions]: #definitions
@@ -70,16 +70,16 @@ The client-credentials configuration gets three optional settings. Existing appl
 Application developers who use client credentials are the ones affected. The API token method and the no-credentials method have no token to refresh, so nothing changes for them.
 
 - Application code does not have to change. The defaults apply when the SDK is upgraded.
-- The three optional settings sit on each SDK's client-credentials configuration object, next to the client ID and secret. The SDK validates them when it creates the client.
+- The three optional settings sit in one group, `tokenRefreshConfig`, on each SDK's client-credentials configuration object, next to the client ID and secret. The SDK validates them when it creates the client.
 - They cannot be set per request or at the top level of the client configuration. [Alternatives](#alternatives) explains why. Java is a partial exception, because it accepts a whole credentials object with a single request. [Where the changes land](#where-the-changes-land) describes what happens then.
 
 ## The settings
 
 | Setting | What it does | Default | Accepted values |
 |---|---|---|---|
-| `tokenRefreshRatio` | The fraction of a token's lifetime after which the SDK starts trying to replace it | `0.8` | `0.5` to `0.9` |
-| `tokenRefreshJitterRatio` | The upper bound of a random fraction added to the ratio, so that clients started together do not all refresh together. `0` turns jitter off | `0.1` | `0` to `0.4` |
-| `tokenRefreshCutoffInSec` | After a failed background refresh, the SDK does not retry during the last this-many seconds of a token's life. `0` turns the cutoff off | `60` | A whole number, `0` or more |
+| `tokenRefreshConfig.ratio` | The fraction of a token's lifetime after which the SDK starts trying to replace it | `0.8` | `0.5` to `0.9` |
+| `tokenRefreshConfig.jitterRatio` | The upper bound of a random fraction added to the ratio, so that clients started together do not all refresh together. `0` turns jitter off | `0.1` | `0` to `0.4` |
+| `tokenRefreshConfig.cutoffInSec` | After a failed background refresh, the SDK does not retry during the last this-many seconds of a token's life. `0` turns the cutoff off | `60` | A whole number, `0` or more |
 
 The ratio plus the jitter never passes `0.9`. If the two settings add up to more than that, the SDK draws the jitter from a smaller range, `0` to `0.9` minus the ratio, so refresh points stay spread over that range and do not collect at `0.9`. That is why the jitter stops at `0.4`. The lowest ratio is `0.5`, so a larger jitter could never be used in full. With a ratio of `0.9` there is no room left, and jitter has no effect.
 
@@ -89,16 +89,16 @@ The two ratios accept any number in their range, with no limit on decimal places
 
 ## The settings in each SDK
 
-| SDK | Ratio | Jitter | Cutoff | Where |
-|---|---|---|---|---|
-| JS | `tokenRefreshRatio?: number` | `tokenRefreshJitterRatio?: number` | `tokenRefreshCutoffInSec?: number` | `credentials.config` |
-| Go | `ClientCredentialsTokenRefreshRatio *float64` | `ClientCredentialsTokenRefreshJitterRatio *float64` | `ClientCredentialsTokenRefreshCutoffInSec *int` | `credentials.Config` |
-| Python | `token_refresh_ratio: float \| None` | `token_refresh_jitter_ratio: float \| None` | `token_refresh_cutoff_in_sec: int \| None` | `CredentialConfiguration` |
-| Java | `.tokenRefreshRatio(Double)` | `.tokenRefreshJitterRatio(Double)` | `.tokenRefreshCutoffInSec(Integer)` | `ClientCredentials` |
-| .NET | `double? TokenRefreshRatio` | `double? TokenRefreshJitterRatio` | `int? TokenRefreshCutoffInSec` | `CredentialsConfig` |
-| Spring Boot starter | `openfga.credentials.config.token-refresh-ratio` | `openfga.credentials.config.token-refresh-jitter-ratio` | `openfga.credentials.config.token-refresh-cutoff-in-sec` | `OpenFgaProperties` |
+| SDK | Group | Ratio | Jitter | Cutoff | Where |
+|---|---|---|---|---|---|
+| JS | `tokenRefreshConfig?: TokenRefreshConfig` | `ratio?: number` | `jitterRatio?: number` | `cutoffInSec?: number` | `credentials.config` |
+| Go | `ClientCredentialsTokenRefreshConfig *TokenRefreshConfig` | `Ratio *float64` | `JitterRatio *float64` | `CutoffInSec *int` | `credentials.Config` |
+| Python | `token_refresh_config: TokenRefreshConfiguration \| None` | `ratio: float \| None` | `jitter_ratio: float \| None` | `cutoff_in_sec: int \| None` | `CredentialConfiguration` |
+| Java | `.tokenRefreshConfig(TokenRefreshConfig)` | `.ratio(Double)` | `.jitterRatio(Double)` | `.cutoffInSec(Integer)` | `ClientCredentials` |
+| .NET | `TokenRefreshConfig? TokenRefreshConfig` | `double? Ratio` | `double? JitterRatio` | `int? CutoffInSec` | `CredentialsConfig` |
+| Spring Boot starter | `openfga.credentials.config.token-refresh-config` | `.ratio` | `.jitter-ratio` | `.cutoff-in-sec` | `OpenFgaProperties` |
 
-- A setting that is not set uses its default. Go uses pointer fields for this, because in Go a number that is not set reads as `0`, and `0` is a valid value for the jitter and the cutoff.
+- A setting that is not set uses its default, and leaving out the whole group means all three defaults. Go uses pointer fields for this, because in Go a number that is not set reads as `0`, and `0` is a valid value for the jitter and the cutoff.
 - A value outside the accepted range makes client creation fail in all five SDKs, with the error that SDK already uses for an invalid configuration value. JS, Go and .NET already validate configuration when the client is created. Java and Python validate it on each API call today, so for them this check comes earlier than their existing ones. In Java, a credentials object passed with a single request cannot be checked when the client is created. The SDK checks it when that request is made, before it looks up the token, so an invalid value fails the request even when a token for those credentials is already stored.
 - Python's sync and async clients share the same configuration and follow the same rules.
 
@@ -116,9 +116,11 @@ const fgaClient = new OpenFgaClient({
       apiAudience: process.env.FGA_API_AUDIENCE,
       clientId: process.env.FGA_CLIENT_ID,
       clientSecret: process.env.FGA_CLIENT_SECRET,
-      tokenRefreshRatio: 0.5,        // optional, default 0.8
-      tokenRefreshJitterRatio: 0.05, // optional, default 0.1
-      tokenRefreshCutoffInSec: 30,   // optional, default 60
+      tokenRefreshConfig: { // optional, and so is each setting in it
+        ratio: 0.5,         // default 0.8
+        jitterRatio: 0.05,  // default 0.1
+        cutoffInSec: 30,    // default 60
+      },
     },
   },
 });
@@ -174,7 +176,7 @@ The SDK keeps three values together: the access token, `refreshAt` and `expiresA
 When a token exchange returns a token with lifetime `T`:
 
 - `expiresAt = now + T`.
-- `refreshAt = now + T * effectiveRatio`, where `effectiveRatio = tokenRefreshRatio + random(0, jitterRange)` is sampled once per token and `jitterRange = min(tokenRefreshJitterRatio, 0.9 - tokenRefreshRatio)`.
+- `refreshAt = now + T * effectiveRatio`, where `effectiveRatio = tokenRefreshConfig.ratio + random(0, jitterRange)` is sampled once per token and `jitterRange = min(tokenRefreshConfig.jitterRatio, 0.9 - tokenRefreshConfig.ratio)`.
 - The lifetime comes only from `expires_in` in the token exchange response. Access tokens are opaque to the SDK and are never decoded.
 - `now` is the time the response arrives, so the SDK's expiry is later than the issuer's by the time the response took to arrive. The [`401` handling](#handling-a-401) covers a token that expires on the server first.
 - All five SDKs read the time in UTC, never in local time, so a time zone or daylight-saving change does not move the refresh point. If the machine's clock is set back, the SDK can treat an expired token as valid. The [`401` handling](#handling-a-401) covers that. [Alternatives](#alternatives) explains why the SDKs do not use a monotonic clock.
@@ -214,7 +216,7 @@ flowchart TD
 ## When a token exchange ends
 
 - It succeeds. The SDK stores the new token with its `refreshAt` and `expiresAt`. Calls that were waiting continue with it.
-- It fails and the current token is still valid. The SDK keeps the token and moves `refreshAt` to half the remaining time: `now + (expiresAt - now) / 2`. No caller receives the error. The step is always a halving, whatever `tokenRefreshRatio` is set to. If that point falls inside the last `tokenRefreshCutoffInSec` seconds, the SDK does not retry. It sets `refreshAt` to `expiresAt`, so calls keep using the token, without taking the lock, until it expires.
+- It fails and the current token is still valid. The SDK keeps the token and moves `refreshAt` to half the remaining time: `now + (expiresAt - now) / 2`. No caller receives the error. The step is always a halving, whatever `tokenRefreshConfig.ratio` is set to. If that point falls inside the last `tokenRefreshConfig.cutoffInSec` seconds, the SDK does not retry. It sets `refreshAt` to `expiresAt`, so calls keep using the token, without taking the lock, until it expires.
 - It fails and there is no valid token. Every call waiting on that exchange fails with the SDK's authentication error. The next call starts a new exchange.
 
 A failure is a network error, a timeout, or an error response from the token endpoint after the SDK's usual retries for that request. The SDK treats them all the same way.
@@ -313,8 +315,8 @@ retire(e):
 storeNewToken(response):
     T              = response.expires_in
     // Sampled once per token. The jitter range is cut to what fits below 0.9.
-    jitterRange    = min(tokenRefreshJitterRatio, 0.9 - tokenRefreshRatio)
-    effectiveRatio = tokenRefreshRatio + random(0, jitterRange)
+    jitterRange    = min(tokenRefreshConfig.jitterRatio, 0.9 - tokenRefreshConfig.ratio)
+    effectiveRatio = tokenRefreshConfig.ratio + random(0, jitterRange)
     token = { response.access_token,
               refreshAt: now + T * effectiveRatio,
               expiresAt: now + T }
@@ -326,9 +328,9 @@ backOff():
         return                                      // no valid token to keep
     // Keep the token and try again at half the remaining time.
     next = now + (t.expiresAt - now) / 2
-    // No retry in the last tokenRefreshCutoffInSec seconds. Setting refreshAt to
+    // No retry in the last tokenRefreshConfig.cutoffInSec seconds. Setting refreshAt to
     // expiresAt keeps calls on the path without the lock (Case 1) until expiry.
-    if t.expiresAt - next <= tokenRefreshCutoffInSec:
+    if t.expiresAt - next <= tokenRefreshConfig.cutoffInSec:
         next = t.expiresAt
     token = { t.accessToken,
               refreshAt: next,
@@ -419,9 +421,9 @@ The SDK counts every successful token exchange, in the foreground or in the back
 
 ## Where the changes land
 
-1. `sdk-generator` gets the default values as shared constants, and the README section that documents the three new settings (`tokenRefreshRatio`, `tokenRefreshJitterRatio` and `tokenRefreshCutoffInSec`, described under [The settings](#the-settings)).
+1. `sdk-generator` gets the default values as shared constants, and the README section that documents the three new settings (`tokenRefreshConfig.ratio`, `tokenRefreshConfig.jitterRatio` and `tokenRefreshConfig.cutoffInSec`, described under [The settings](#the-settings)).
 2. The token logic is written by hand in each of the five SDK repositories, with one pull request per SDK. Every SDK tests the scenarios listed under [Test scenarios](#test-scenarios) with a controlled clock.
-3. The Spring Boot starter gets the three matching properties (`token-refresh-ratio`, `token-refresh-jitter-ratio` and `token-refresh-cutoff-in-sec`) once the Java SDK release is out.
+3. The Spring Boot starter gets the three matching properties (`token-refresh-config.ratio`, `token-refresh-config.jitter-ratio` and `token-refresh-config.cutoff-in-sec`) once the Java SDK release is out.
 4. The CLI and the Terraform provider pick up the new behaviour with the default settings when they update `go-sdk`.
 
 In the Java SDK, credentials can also be passed with a single request, so one client can see several credentials objects. The SDK stores a separate token for each distinct combination of client ID, client secret, issuer, audience and scopes, and refreshes each token on its own. Each of those tokens has its own lock and its own running exchange. Where the pseudocode and the concurrency rules say "per client", in Java they apply per token, so a call never waits on an exchange that was started for different credentials. The ratio, jitter and cutoff settings are not part of that combination. If two credentials objects differ only in those three settings, they share one token, and it is refreshed with the settings of whichever was used first. Making the settings part of the combination would mean two tokens for the same identity. The Java README will document this.
@@ -499,6 +501,7 @@ The SDKs no longer use `TokenExpiryThresholdBufferInSec` and `TokenExpiryJitterI
 - A default ratio of `0.5` gives a 24-hour token 9.6 to 12 hours of runway instead of 2.4 to 4.8, for about 55 token requests a month per instance instead of about 35. The default is `0.8`, and `0.5` remains available as a setting.
 - Reading the expiry from the token's `exp` claim would remove the small difference between the SDK's expiry and the issuer's. Access tokens are opaque to clients ([RFC 6749, section 1.4](https://datatracker.ietf.org/doc/html/rfc6749#section-1.4)): only the API they are sent to should read them. The SDKs therefore use only `expires_in`.
 - A monotonic clock, which only counts elapsed time, would ignore corrections to the machine's clock, but on some systems it stops while the machine is asleep, so an expired token could look valid afterwards. [`golang.org/x/oauth2`](https://github.com/golang/oauth2/commit/00dc70155e4c968f5afa403a799926838a4aa28f) compares expiry on the wall clock for that reason. Using a monotonic clock in only some of the SDKs would make them differ for no benefit, and with UTC only Python and .NET, which use local time today, have to change.
+- Three separate settings next to the client ID and secret were the first draft. One group keeps them together, gives a later refresh setting a place, and matches the way JS, Go and Python group their retry settings.
 - Putting the settings on the client, or accepting them per request, was also considered. The settings only apply to client credentials, so they sit on that configuration object. A token is shared by every request made with the same credentials, so a per-request value would have no clear meaning.
 - Doing nothing means a token endpoint outage keeps failing API calls while a valid token sits unused, and JS, Python, Java and .NET keep requesting a new token on every call when tokens live 5 minutes or less.
 
