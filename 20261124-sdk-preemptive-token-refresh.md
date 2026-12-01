@@ -406,7 +406,7 @@ The OAuth specifications allow for this. A server may expire a token early, so a
 - The SDK discards the cached token only if it is still the token that was sent with the rejected request. If another call has already replaced it, the SDK keeps the new token, so parallel `401` responses cannot throw away a token that was just fetched.
 - The call is then in Case 3, so it waits for the shared token exchange. If another call has already stored a new token, the call is in Case 1 instead and uses that token without waiting.
 - If that token exchange fails, the call returns the SDK's authentication error and does not resend the request.
-- Otherwise the SDK resends the request once. If the resent request also gets `401`, the SDK discards the new token as well and returns the `401` error. A request is never resent twice.
+- Otherwise the SDK resends the request once. If the resent request also gets `401`, the SDK discards the new token as well and returns the `401` error. A request is never resent twice. This resend is separate from the SDK's retries for `429` and `5xx`. It does not count against the retry limit (`maxRetry`), and it also happens when that limit is `0`. The first send and the resend each keep their own retries, so one API call sends at most `2 x (maxRetry + 1)` requests to OpenFGA.
 - Resending is safe for writes as well as reads, because OpenFGA authenticates a request before it runs it. A request answered with `401` was not executed.
 - Whether a call that started in Case 3 should use this path at all is an [unresolved question](#unresolved-questions).
 
