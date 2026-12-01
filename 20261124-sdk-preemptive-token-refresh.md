@@ -79,9 +79,11 @@ Application developers who use client credentials are the ones affected. The API
 |---|---|---|---|
 | `tokenRefreshRatio` | The fraction of a token's lifetime after which the SDK starts trying to replace it | `0.8` | `0.5` to `0.9` |
 | `tokenRefreshJitterRatio` | The upper bound of a random fraction added to the ratio, so that clients started together do not all refresh together. `0` turns jitter off | `0.1` | `0` to `0.4` |
-| `tokenRefreshCutoffInSec` | The SDK does not start a background refresh during the last this-many seconds of a token's life. `0` turns the cutoff off | `60` | A whole number, `0` or more |
+| `tokenRefreshCutoffInSec` | After a failed background refresh, the SDK does not retry during the last this-many seconds of a token's life. `0` turns the cutoff off | `60` | A whole number, `0` or more |
 
 The ratio plus the jitter never passes `0.9`. If the two settings add up to more than that, the SDK draws the jitter from a smaller range, `0` to `0.9` minus the ratio, so refresh points stay spread over that range and do not collect at `0.9`. That is why the jitter stops at `0.4`. The lowest ratio is `0.5`, so a larger jitter could never be used in full. With a ratio of `0.9` there is no room left, and jitter has no effect.
+
+The cutoff applies only to retries. The first background refresh of a token always starts at its refresh point. After a failed refresh the SDK tries again at half the remaining time, so each retry comes closer to the token's expiry. Without a limit the retries would follow each other ever faster in the token's last seconds. The cutoff stops them before that. With the default of 60, the SDK makes no retry in the last 60 seconds of a token's life. For example, if a refresh fails with 3 minutes left, the SDK retries with 90 seconds left. If that also fails, the next retry would come with 45 seconds left. That is inside the cutoff, so the SDK makes no further attempt and uses the token until it expires. With `0`, retries continue until the token expires.
 
 The two ratios accept any number in their range, with no limit on decimal places. A limit would protect nothing that the range check does not, and checking decimal places on floating-point numbers is unreliable. A ratio that is not a number (NaN) is rejected, and so is a cutoff that is not a whole number.
 
@@ -137,9 +139,9 @@ No API call failed or waited. Today, JS, Python, Java and .NET start replacing a
 
 ## Example 2: a 5-minute token with the defaults
 
-The ratio puts the refresh point 240 to 270 seconds into the token's life, which leaves 30 to 60 seconds. That is inside the 60-second cutoff, so the SDK does not refresh in the background. It uses the token for the full 5 minutes, and the first call after that waits for a new token. That is one token request every 5 minutes. Today JS, Python, Java and .NET make one on every API call, and Go makes one every 4 minutes 50 seconds.
+The ratio puts the refresh point 240 to 270 seconds into the token's life, which leaves 30 to 60 seconds. The first call after that point starts a background refresh and is sent with the current token. When the refresh succeeds, the token is replaced before it expires and no call waits. That is one token request every 4 to 4.5 minutes. Today JS, Python, Java and .NET make one on every API call, and Go makes one every 4 minutes 50 seconds.
 
-To give a short-lived token a background refresh, lower the ratio or the cutoff. With a ratio of `0.5`, the refresh point is 150 to 180 seconds in, with 2 to 2.5 minutes left. **_This will be noted explicitly in the README.md of each SDK._**
+If that refresh fails, 30 to 60 seconds are left. Half of that is inside the 60-second cutoff, so the SDK does not retry. It uses the token until it expires, and the first call after that waits for a new token. To give a short-lived token room for a retry, lower the ratio or the cutoff. With a ratio of `0.5`, the refresh point is 150 to 180 seconds in, with 2 to 2.5 minutes left. **_This will be noted explicitly in the README.md of each SDK._**
 
 ## Example 3: a token that OpenFGA rejects
 
@@ -149,14 +151,18 @@ A `403` is handled as it is today. It means the token is valid but is not allowe
 
 ## Runway by token lifetime
 
-The table assumes the default jitter (0.1) and cutoff (60 seconds). Each range is the time left on the token at its refresh point. Refresh attempts can start until 60 seconds before expiry.
+The table assumes the default jitter (0.1) and cutoff (60 seconds). Each range is the time left on the token at its refresh point, when the first attempt starts. A failed attempt is retried at half the remaining time, unless that point falls inside the last 60 seconds. So an attempt that fails with 2 minutes or less left is not retried.
 
-| Token lifetime | Ratio `0.8` (default) | Ratio `0.5` |
-| --- | --- | --- |
-| 24 hours | 2.4 to 4.8 hours | 9.6 to 12 hours |
-| 1 hour | 6 to 12 minutes | 24 to 30 minutes |
-| 10 minutes | 1 to 2 minutes | 4 to 5 minutes |
-| 5 minutes | None (inside the cutoff) | 2 to 2.5 minutes |
+| Token lifetime | Ratio `0.8` (default) | Ratio `0.5` | Retry after a failed first attempt, at the default ratio |
+| --- | --- | --- | --- |
+| 24 hours | 2.4 to 4.8 hours | 9.6 to 12 hours | Yes |
+| 1 hour | 6 to 12 minutes | 24 to 30 minutes | Yes |
+| 30 minutes | 3 to 6 minutes | 12 to 15 minutes | Yes |
+| 15 minutes | 1.5 to 3 minutes | 6 to 7.5 minutes | Depends on the jitter |
+| 10 minutes | 1 to 2 minutes | 4 to 5 minutes | No |
+| 5 minutes | 30 to 60 seconds | 2 to 2.5 minutes | No |
+
+With the defaults, a token of 10 minutes or less gets one attempt, and a token longer than 20 minutes has room for a second one. Between the two it depends on the jitter. These figures count from the moment the first attempt fails, so an attempt that takes long to fail leaves less room.
 
 # How it Works
 [how-it-works]: #how-it-works
@@ -181,7 +187,7 @@ Every API call finds the token in one of three cases.
 | Case | When | What the call does |
 |---|---|---|
 | Case 1 (fresh) | `now < refreshAt` | Uses the token. |
-| Case 2 (refresh due) | `refreshAt <= now < expiresAt` | Uses the token straight away. If more than `tokenRefreshCutoffInSec` seconds are left before `expiresAt` and no token exchange is running, it also starts one in the background. The call does not wait for it. |
+| Case 2 (refresh due) | `refreshAt <= now < expiresAt` | Uses the token straight away. If no token exchange is running, it also starts one in the background. The call does not wait for it. |
 | Case 3 (no usable token) | First call, token discarded after a `401`, or `now >= expiresAt` | Waits for a token exchange, starting one if none is running. If the exchange fails, the call fails with the SDK's authentication error, as it does today. |
 
 The SDK does nothing between calls. It has no timer, so an idle client makes no token requests and has nothing to stop when the application exits. Creating a client still makes no network call.
@@ -190,9 +196,9 @@ The SDK does nothing between calls. It has no timer, so an idle client makes no 
 flowchart TD
     call(["API call"]) --> state{"Token state?"}
     state -- "Case 1: fresh" --> send["Send the request with the token"]
-    state -- "Case 2: refresh due" --> cut{"More than the cutoff left, and no exchange running?"}
-    cut -- "Yes" --> bg["Start a background token exchange. Do not wait for it"]
-    cut -- "No" --> send
+    state -- "Case 2: refresh due" --> running{"Is a token exchange already running?"}
+    running -- "No" --> bg["Start a background token exchange. Do not wait for it"]
+    running -- "Yes" --> send
     bg --> send
     state -- "Case 3: no usable token" --> wait["Wait for the token exchange. Start one if none is running"]
     wait --> got{"Token exchange succeeded?"}
@@ -208,7 +214,7 @@ flowchart TD
 ## When a token exchange ends
 
 - It succeeds. The SDK stores the new token with its `refreshAt` and `expiresAt`. Calls that were waiting continue with it.
-- It fails and the current token is still valid. The SDK keeps the token and moves `refreshAt` to half the remaining time: `now + (expiresAt - now) / 2`. No caller receives the error. The step is always a halving, whatever `tokenRefreshRatio` is set to. Once `tokenRefreshCutoffInSec` seconds or fewer are left, Case 2 starts no further exchange, so the SDK uses the token until it expires.
+- It fails and the current token is still valid. The SDK keeps the token and moves `refreshAt` to half the remaining time: `now + (expiresAt - now) / 2`. No caller receives the error. The step is always a halving, whatever `tokenRefreshRatio` is set to. If that point falls inside the last `tokenRefreshCutoffInSec` seconds, the SDK does not retry. It sets `refreshAt` to `expiresAt`, so calls keep using the token, without taking the lock, until it expires.
 - It fails and there is no valid token. Every call waiting on that exchange fails with the SDK's authentication error. The next call starts a new exchange.
 
 A failure is a network error, a timeout, or an error response from the token endpoint after the SDK's usual retries for that request. The SDK treats them all the same way.
@@ -219,7 +225,9 @@ flowchart TD
     ok -- "Yes" --> store["Store the new token with its refreshAt and expiresAt"]
     store --> go(["Waiting calls continue with the new token"])
     ok -- "No" --> valid{"Is the current token still valid?"}
-    valid -- "Yes" --> half(["Keep the token. Move refreshAt to half the remaining time. No caller sees the error"])
+    valid -- "Yes" --> room{"Does half the remaining time leave more than the cutoff?"}
+    room -- "Yes" --> half(["Keep the token. Move refreshAt to half the remaining time. No caller sees the error"])
+    room -- "No" --> keep(["Keep the token until it expires. Make no further background attempt. No caller sees the error"])
     valid -- "No" --> fail(["Waiting calls get the authentication error. The next call starts a new exchange"])
 ```
 
@@ -254,9 +262,7 @@ getAccessToken():
         if t is not empty and now < t.refreshAt:    // Case 1: a new token was just stored
             return t.accessToken
         if t is not empty and now < t.expiresAt:    // Case 2: refresh due
-            // No background refresh in the last tokenRefreshCutoffInSec seconds.
-            if t.expiresAt - now > tokenRefreshCutoffInSec:
-                startOrJoinExchange()               // not waited for
+            startOrJoinExchange()                   // not waited for
             return t.accessToken
         e = startOrJoinExchange()                   // Case 3: no usable token
 
@@ -316,8 +322,13 @@ backOff():
     if t is empty or now >= t.expiresAt:
         return                                      // no valid token to keep
     // Keep the token and try again at half the remaining time.
+    next = now + (t.expiresAt - now) / 2
+    // No retry in the last tokenRefreshCutoffInSec seconds. Setting refreshAt to
+    // expiresAt keeps calls on the path without the lock (Case 1) until expiry.
+    if t.expiresAt - next <= tokenRefreshCutoffInSec:
+        next = t.expiresAt
     token = { t.accessToken,
-              refreshAt: now + (t.expiresAt - now) / 2,
+              refreshAt: next,
               expiresAt: t.expiresAt }
 
 // Every API request.
@@ -349,8 +360,8 @@ discardToken(used):
 
 | Situation | What the SDK does |
 |---|---|
-| A background refresh fails and more than the cutoff remains | Keeps using the current token and tries again at half the remaining time. No API call is affected. |
-| A background refresh fails and the cutoff or less remains | Keeps using the current token until it expires. It makes no further background attempt for that token. |
+| A background refresh fails, and half the remaining time leaves more than the cutoff | Keeps using the current token and tries again at half the remaining time. No API call is affected. |
+| A background refresh fails, and half the remaining time leaves the cutoff or less | Keeps using the current token until it expires. It makes no further background attempt for that token. |
 | The token exchange fails in Case 3 | Every call waiting on that exchange fails with the SDK's authentication error, as today. The next call starts a new exchange. |
 | OpenFGA returns `401` | Discards the token that was sent, waits for a new one and resends the request once. If the token exchange fails, the call returns the authentication error. If the resent request also gets `401`, the SDK discards the new token too and returns the `401` error. |
 | OpenFGA returns `403` or any other error | Keeps the token and handles the error as today. |
@@ -419,7 +430,7 @@ The refresh itself is not a breaking change. It changes or removes no public API
 
 ## What changes without any code change
 
-- Tokens are requested at 80 to 90% of the lifetime instead of 5 to 10 minutes before expiry (10 seconds in Go). For a 24-hour token that is about 35 requests a month per always-on instance instead of about 30. For a token of 5 minutes or less, JS, Python, Java and .NET make one request per lifetime instead of one per API call.
+- Tokens are requested at 80 to 90% of the lifetime instead of 5 to 10 minutes before expiry (10 seconds in Go). For a 24-hour token that is about 35 requests a month per always-on instance instead of about 30. For a token of 5 minutes or less, JS, Python, Java and .NET make one request per 80 to 90% of a lifetime instead of one per API call.
 - A failed token exchange no longer fails an API call while the current token is valid.
 - A `401` is retried once with a new token.
 
@@ -438,8 +449,8 @@ The SDKs no longer use `TokenExpiryThresholdBufferInSec` and `TokenExpiryJitterI
 # Drawbacks
 [drawbacks]: #drawbacks
 
-- Long-lived tokens are requested more often. For a 24-hour token, an instance that runs all month makes about 35 token requests at the default ratio and about 55 at `0.5`, against about 30 today. This matters where the token issuer meters or rate limits token requests. Short-lived tokens go the other way: one request per lifetime instead of one per API call.
-- Short-lived tokens get no background refresh by default. With the default ratio and cutoff, a token that lives 5 minutes or less is used until it expires, and the next call waits for a new one. Such tokens need a lower ratio or cutoff to get any runway.
+- Long-lived tokens are requested more often. For a 24-hour token, an instance that runs all month makes about 35 token requests at the default ratio and about 55 at `0.5`, against about 30 today. This matters where the token issuer meters or rate limits token requests. Short-lived tokens go the other way: one request per 80 to 90% of a lifetime instead of one per API call.
+- Short-lived tokens get one attempt by default. With the default ratio and cutoff, a token that lives 10 minutes or less gets a single background refresh attempt. If it fails, the token is used until it expires, and the next call waits for a new one. A token longer than 20 minutes has room for a second attempt. Between 10 and 20 minutes it depends on the jitter, and the longer the token, the more likely a second attempt is. A token of 20 minutes or less needs a lower ratio or cutoff to be sure of a second attempt.
 - The second attempt is slow on long-lived tokens. After a failed refresh, the next attempt comes at half the remaining time. For a 24-hour token at the default ratio that is 1.2 to 2.4 hours later, even if the token endpoint recovers after a minute. The current token stays valid throughout, so API calls are not affected.
 - No caller sees a failed background refresh. Today a failed token request fails an API call. With this change it does not, so a wrong secret or an unreachable issuer can go unnoticed until the token expires.
 - A `401` that persists costs more than it does today. If OpenFGA keeps answering `401` even with a new token, for example because the audience is wrong, the first failing call discards its token, gets a new one, resends the request and discards that token too. Every later failing call then starts with no token (Case 3), so it makes two token requests and sends the request twice. Today such a call makes no token request and sends the request once. Concurrent calls still share token requests. Whether a call that starts in Case 3 should use the `401` path at all is an [unresolved question](#unresolved-questions).
