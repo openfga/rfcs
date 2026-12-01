@@ -250,6 +250,8 @@ The behaviour described as one language-neutral block. [In each runtime](#in-eac
 //             starts, and it ends once, with the new access token or with an error.
 //   start f   run f without waiting for it to finish
 //   wait for  pause until that handle ends, then receive its token or its error
+//   on error  covers every way the work can stop early. That includes the exchange
+//             itself being cancelled (in Python, CancelledError is not an Exception).
 
 // Runs before every API request. Returns a token, or fails with the exchange's error.
 getAccessToken():
@@ -386,7 +388,7 @@ Every runtime follows the pseudocode. They differ in how the exchange is started
 | JS | The exchange is one shared promise. A Case 2 call starts it without awaiting it and attaches an error handler at once, so a failure is not an unhandled rejection | Waiting calls await the same promise. One of them cannot cancel it for the others |
 | Go | One goroutine. Its context ignores every caller's cancellation, so no caller can stop it, and it has its own timeout, so it always ends | Each waiting call waits for whichever comes first: a channel that closes when the exchange ends, or the end of its own request context |
 | Java | The JDK HTTP client's asynchronous send, so the SDK creates no thread and no executor. A Case 2 call gets back an already completed future that holds the current token, not the future of the exchange | One in-flight `CompletableFuture`. Each waiting call gets a copy, so cancelling the copy does not cancel the exchange |
-| Python (async) | An `asyncio` task. The client keeps a reference to it, so it is not garbage-collected while it runs | Waiting calls await the task through `asyncio.shield`, so cancelling one call does not cancel the task |
+| Python (async) | An `asyncio` task. The client keeps a reference to it, so it is not garbage-collected while it runs. The task clears the record in a `finally`, so a cancelled task clears it too, and a task that has already ended counts as no exchange | Waiting calls await the task through `asyncio.shield`, so cancelling one call does not cancel the task |
 | Python (sync) | One short-lived daemon thread, which does not keep the interpreter from exiting | A `Future` shared by the waiting threads. Each thread takes it under the lock, releases the lock, then waits for its result. In Case 3, if no exchange is running, the first caller makes the token request on its own thread instead of starting one |
 | .NET | One shared `Task`. If it fails, the SDK reads its exception, so the application does not get an unobserved task exception | The task runs with `CancellationToken.None`, so no caller can cancel it. Each waiting call waits on it with its own cancellation token, which ends only that call's wait |
 
