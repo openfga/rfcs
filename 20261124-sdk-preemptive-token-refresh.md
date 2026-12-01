@@ -5,7 +5,7 @@
 - Author(s): [@cluelessno1](https://github.com/cluelessno1)
 - Status: Draft <!-- Acceptable values: Draft, Approved, On Hold, Superseded -->
 - RFC Pull Request: https://github.com/openfga/rfcs/pull/42
-- Relevant Issues:
+- Relevant Issues: [openfga/java-sdk#388](https://github.com/openfga/java-sdk/issues/388), [openfga/java-sdk#389](https://github.com/openfga/java-sdk/pull/389)
 - Supersedes: N/A
 
 # Summary
