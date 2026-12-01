@@ -301,7 +301,8 @@ runExchange(e):
         end e with the error
 
 // Called with the lock held. Clears the record only if it still holds this handle.
-// The check matters in one case. If storeNewToken fails, runExchange has already
+// The check matters in one case. If storeNewToken fails (for example because
+// expires_in is too large for the runtime's date type), runExchange has already
 // called retire(e) once, and its error path calls it again. Between the two, another
 // API call may have started a new exchange, and its record must stay.
 retire(e):
@@ -374,7 +375,7 @@ discardToken(used):
 All six runtimes (Python has a sync and an async client) follow the same five rules.
 
 1. A call that finds a fresh token takes no lock. Every change to the token, or to the record of the running exchange, is made under one lock per client, so the token, `refreshAt` and `expiresAt` always change together. The three values are one immutable object, and a change replaces the reference to it in a single step, so a call that reads without the lock gets one complete object, the old one or the new one. Go publishes the reference through `atomic.Pointer`, Java through an `AtomicReference`, .NET through a `volatile` field, and Python's sync client by rebinding one attribute. The SDK never holds the lock while it waits for a network call. JS and Python's async client run on one thread and need no lock.
-2. A client runs one token exchange at a time. However many calls arrive at once, the client sends one token request. Calls in Case 2 return at once with the cached token. Calls in Case 3 wait on the same exchange. Before it starts an exchange, the client checks the token again under the lock, so a call that read an old token just before an exchange finished does not start another.
+2. A client runs one token exchange at a time. However many calls arrive at once, the client sends one token request. Calls in Case 2 return at once with the cached token. Calls in Case 3 wait on the same exchange. Before it starts an exchange, the client checks the token again under the lock (double-checked locking), so a call that read an old token just before an exchange finished does not start another.
 3. Every token request has a timeout. Each attempt uses the SDK's configured timeout, or 10 seconds if none is set. The record of the running exchange is always cleared when it ends, so a token endpoint that never answers cannot block later exchanges. It is cleared in the same step that stores the new token or moves `refreshAt`. Otherwise a call whose new token was just rejected with `401` could join the exchange that fetched that token and receive it again. An exchange is recorded before it can end, so the record is never left pointing at a finished exchange.
 4. One caller giving up does not stop the exchange. If several calls are waiting for a token exchange and one of them is cancelled or times out, only that call stops waiting. The exchange continues and the other calls get its result.
 5. Background errors stay inside the SDK. They do not surface as unhandled promise rejections or unobserved task exceptions. A background refresh also leaves no timer or non-daemon thread behind, so the application can shut down without closing the client.
