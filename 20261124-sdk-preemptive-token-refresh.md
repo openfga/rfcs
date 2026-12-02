@@ -5,7 +5,7 @@
 - Author(s): [@cluelessno1](https://github.com/cluelessno1)
 - Status: Draft <!-- Acceptable values: Draft, Approved, On Hold, Superseded -->
 - RFC Pull Request: https://github.com/openfga/rfcs/pull/42
-- Relevant Issues: [openfga/java-sdk#388](https://github.com/openfga/java-sdk/issues/388), [openfga/java-sdk#389](https://github.com/openfga/java-sdk/pull/389), [openfga/openfga#3435](https://github.com/openfga/openfga/issues/3435)
+- Relevant Issues: [openfga/java-sdk#388](https://github.com/openfga/java-sdk/issues/388), [openfga/java-sdk#389](https://github.com/openfga/java-sdk/pull/389), [openfga/openfga#3435](https://github.com/openfga/openfga/issues/3435), [openfga/sdk-generator#755](https://github.com/openfga/sdk-generator/issues/755)
 - Supersedes: N/A
 
 # Summary
@@ -178,6 +178,7 @@ When a token exchange returns a token with lifetime `T`:
 - `expiresAt = now + T`.
 - `refreshAt = now + T * effectiveRatio`, where `effectiveRatio = tokenRefreshConfig.ratio + random(0, jitterRange)` is sampled once per token and `jitterRange = min(tokenRefreshConfig.jitterRatio, 0.9 - tokenRefreshConfig.ratio)`.
 - The lifetime comes only from `expires_in` in the token exchange response. Access tokens are opaque to the SDK and are never decoded.
+- `expires_in` is optional in [RFC 6749, section 5.1](https://datatracker.ietf.org/doc/html/rfc6749#section-5.1), and the five SDKs handle a response without it, or with `0`, in different ways today. This RFC does not change that. Each SDK keeps its current behaviour for a missing or zero `expires_in`, and one shared behaviour is tracked in [openfga/sdk-generator#755](https://github.com/openfga/sdk-generator/issues/755).
 - `now` is the time the response arrives, so the SDK's expiry is later than the issuer's by the time the response took to arrive. The [`401` handling](#handling-a-401) covers a token that expires on the server first.
 - All five SDKs read the time in UTC, never in local time, so a time zone or daylight-saving change does not move the refresh point. If the machine's clock is set back, the SDK can treat an expired token as valid. The [`401` handling](#handling-a-401) covers that. [Alternatives](#alternatives) explains why the SDKs do not use a monotonic clock.
 - `refreshAt` and `expiresAt` keep the clock's full precision and are not rounded to whole seconds. Rounding would be one more rule for every SDK to match, and it would change nothing a user can see.
@@ -472,6 +473,12 @@ Every SDK covers these with a clock the test controls.
 21. A ratio and a jitter ratio that add up to more than `0.9` are accepted, and the refresh point never passes `0.9` of the lifetime.
 22. An invalid value fails when the client is created, with the error that SDK uses for an invalid configuration value. In Java, an invalid value in credentials passed with a single request fails that request.
 23. A failed background refresh raises nothing in the application, and the process can exit without closing the client.
+24. The resend after a rejected token still happens when `maxRetry` is `0`, and it does not use up the retry budget of either send.
+25. The issuer returns the same token at the refresh point. Calls keep using it until it expires, and no API call fails.
+26. A token response without `expires_in`, or with `0`, is handled as that SDK handles it today.
+27. Java: two credentials objects for different identities, passed with single requests, never share a token or a token exchange. Two credentials objects that differ only in their `tokenRefreshConfig` share one token, refreshed with the settings of the one used first.
+28. Python async: `close()` cancels a running background refresh and waits for it. A cancelled exchange clears its record, so the next call starts a new one.
+29. Python sync: after a fork, the child process starts with a new lock and no running exchange.
 
 # Migration
 [migration]: #migration
