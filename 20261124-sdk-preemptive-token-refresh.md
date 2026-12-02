@@ -83,7 +83,7 @@ Application developers who use client credentials are the ones affected. The API
 |---|---|---|---|
 | `tokenRefreshConfig.ratio` | The fraction of a token's usable lifetime after which the SDK starts trying to replace it | `0.8` | `0.5` to `0.9` |
 | `tokenRefreshConfig.jitterRatio` | The upper bound of a random fraction added to the ratio, so that clients started together do not all refresh together. `0` turns jitter off | `0.1` | `0` to `0.4` |
-| `tokenRefreshConfig.cutoffInSec` | After a failed background refresh, the SDK does not retry during the last this-many seconds of a token's life. `0` turns the cutoff off | `60` | A whole number, `0` or more |
+| `tokenRefreshConfig.cutoffInSec` | After a failed background refresh, the SDK does not retry during the last this-many seconds of a token's life. `0` turns the cutoff off | `60` | A whole number of seconds, `0` or more. In Java and the Spring Boot starter, a `Duration` of whole seconds, `0` or more |
 
 The ratio plus the jitter never passes `0.9`. If the two settings add up to more than that, the SDK draws the jitter from a smaller range, `0` to `0.9` minus the ratio, so refresh points stay spread over that range and do not collect at `0.9`. That is why the jitter stops at `0.4`. The lowest ratio is `0.5`, so a larger jitter could never be used in full. With a ratio of `0.9` there is no room left, and jitter has no effect.
 
@@ -98,13 +98,14 @@ The two ratios accept any number in their range, with no limit on decimal places
 | JS | `tokenRefreshConfig?: TokenRefreshConfig` | `ratio?: number` | `jitterRatio?: number` | `cutoffInSec?: number` | `credentials.config` |
 | Go | `ClientCredentialsTokenRefreshConfig *TokenRefreshConfig` | `Ratio *float64` | `JitterRatio *float64` | `CutoffInSec *int` | `credentials.Config` |
 | Python | `token_refresh_config: TokenRefreshConfiguration \| None` | `ratio: float \| None` | `jitter_ratio: float \| None` | `cutoff_in_sec: int \| None` | `CredentialConfiguration` |
-| Java | `.tokenRefreshConfig(TokenRefreshConfig)` | `.ratio(Double)` | `.jitterRatio(Double)` | `.cutoffInSec(Integer)` | `ClientCredentials` |
+| Java | `.tokenRefreshConfig(TokenRefreshConfig)` | `.ratio(Double)` | `.jitterRatio(Double)` | `.cutoff(Duration)` | `ClientCredentials` |
 | .NET | `TokenRefreshConfig? TokenRefreshConfig` | `double? Ratio` | `double? JitterRatio` | `int? CutoffInSec` | `CredentialsConfig` |
-| Spring Boot starter | `openfga.credentials.config.token-refresh-config` | `.ratio` | `.jitter-ratio` | `.cutoff-in-sec` | `OpenFgaProperties` |
+| Spring Boot starter | `openfga.credentials.config.token-refresh-config` | `.ratio` | `.jitter-ratio` | `.cutoff` (a `Duration` of whole seconds, for example `60s`) | `OpenFgaProperties` |
 
 - A setting that is not set uses its default, and leaving out the whole group means all three defaults. Go uses pointer fields for this, because in Go a number that is not set reads as `0`, and `0` is a valid value for the jitter and the cutoff.
 - A value outside the accepted range makes client creation fail in all five SDKs, with the error that SDK already uses for an invalid configuration value. JS, Go and .NET already validate configuration when the client is created. Java and Python validate it on each API call today, so for them this check comes earlier than their existing ones. In Java, a credentials object passed with a single request cannot be checked when the client is created. The SDK checks it when that request is made, before it looks up the token, so an invalid value fails the request even when a token for those credentials is already stored.
 - Python's sync and async clients share the same configuration and follow the same rules.
+- Java takes the cutoff as a `java.time.Duration`, the type Java and Spring Boot use for lengths of time, so it is named `cutoff` without a unit. The Spring Boot starter binds `token-refresh-config.cutoff` to a `Duration`, so it accepts values such as `60s` or `1m`. The cutoff is whole seconds in every SDK, so Java and the Spring Boot starter reject a `Duration` with a part smaller than a second, such as `500ms` or `1.5s`.
 
 ### Example in JS
 
@@ -494,9 +495,9 @@ A failed background refresh is also logged where the SDK already has a way to lo
 
 ## Where the changes land
 
-1. `sdk-generator` gets the default values and the name of the failed token request counter as shared constants, and the README section that documents the three new settings (`tokenRefreshConfig.ratio`, `tokenRefreshConfig.jitterRatio` and `tokenRefreshConfig.cutoffInSec`, described under [The settings](#the-settings)).
+1. `sdk-generator` gets the default values and the name of the failed token request counter as shared constants, and the README section that documents the three new settings (`tokenRefreshConfig.ratio`, `tokenRefreshConfig.jitterRatio` and `tokenRefreshConfig.cutoffInSec`, described under [The settings](#the-settings)). The Java SDK names the cutoff `cutoff` and takes a `Duration`.
 2. The token logic is written by hand in each of the five SDK repositories, with one pull request per SDK. Every SDK tests the scenarios listed under [Test scenarios](#test-scenarios) with a controlled clock.
-3. The Spring Boot starter gets the three matching properties (`token-refresh-config.ratio`, `token-refresh-config.jitter-ratio` and `token-refresh-config.cutoff-in-sec`) once the Java SDK release is out.
+3. The Spring Boot starter gets the three matching properties (`token-refresh-config.ratio`, `token-refresh-config.jitter-ratio` and `token-refresh-config.cutoff`, a `Duration`) once the Java SDK release is out.
 4. The CLI and the Terraform provider pick up the new behaviour with the default settings when they update `go-sdk`.
 
 In the Java SDK, credentials can also be passed with a single request, so one client can see several credentials objects. The SDK stores a separate token for each distinct combination of client ID, client secret, issuer, audience and scopes, and refreshes each token on its own. Each of those tokens has its own lock and its own running exchange. Where the pseudocode and the concurrency rules say "per client", in Java they apply per token, so a call never waits on an exchange that was started for different credentials. The ratio, jitter and cutoff settings are not part of that combination. If two credentials objects differ only in those three settings, they share one token, and it is refreshed with the settings of whichever was used first. Making the settings part of the combination would mean two tokens for the same identity. The Java README will document this.
@@ -525,7 +526,7 @@ Every SDK covers these with a clock the test controls.
 18. A `403` keeps the token, and so does a `401` with neither signal. That covers a `401` with the code `forbidden`, `bearer_token_missing` or `unauthenticated`, and a `401` with no body. No token request is made and nothing is resent.
 19. A ratio below `0.5` or above `0.9` is rejected, and so is a ratio that is not a number.
 20. A jitter ratio below `0` or above `0.4` is rejected, and so is one that is not a number.
-21. A cutoff below `0` is rejected. In JS and Python, where the type allows it, so is a cutoff that is not a whole number.
+21. A cutoff below `0` is rejected. In JS and Python, where the type allows it, so is a cutoff that is not a whole number. In Java and the Spring Boot starter, a negative `Duration` is rejected, and so is one with a part smaller than a second, such as `500ms`.
 22. The values at the ends of each range are accepted. These are a ratio of `0.5` and of `0.9`, a jitter ratio of `0` and of `0.4`, and a cutoff of `0`.
 23. A setting that is left out uses its default, and leaving out the whole group uses all three defaults.
 24. A ratio and a jitter ratio that add up to more than `0.9` are accepted, and the refresh point never passes `0.9` of the lifetime.
