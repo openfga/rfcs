@@ -152,9 +152,9 @@ If that refresh fails, 27 to 54 seconds are left. Half of that is inside the 60-
 
 ## Example 3: a token that OpenFGA rejects
 
-A token can be rejected before the SDK considers it expired, for example when the issuer revokes the token or its signing key, or when the server reaches the token's expiry slightly before the SDK does. OpenFGA answers `401` with the error code `invalid_claims`. If the token is older than the age guard, the SDK discards it, gets a new one and resends the request once. The caller sees the result of the second attempt.
+A token can be rejected before the SDK considers it expired, for example when the issuer revokes the token or its signing key, or when the server reaches the token's expiry slightly before the SDK does. OpenFGA answers `401` with the error code `invalid_claims`. If the token's age is at or above the age guard, the SDK discards it, gets a new one and resends the request once. The caller sees the result of the second attempt.
 
-If the token is younger than the age guard, the SDK keeps it and returns the `401`. A token the SDK has only just received can be rejected because the issuer's clock is slightly ahead of the server's. OpenFGA [checks the token's `iat` with no leeway](https://github.com/openfga/openfga/blob/a6d23adba6a686d94d337958816559acb191f4c1/internal/authn/oidc/oidc.go#L98-L107), so such a token is accepted a moment later, while a new token from the same issuer would be rejected in the same way. Once the token is older than the age guard, the next rejection discards it.
+If the token's age is below the age guard, the SDK keeps it and returns the `401`. A token the SDK has only just received can be rejected because the issuer's clock is slightly ahead of the server's. OpenFGA [checks the token's `iat` with no leeway](https://github.com/openfga/openfga/blob/a6d23adba6a686d94d337958816559acb191f4c1/internal/authn/oidc/oidc.go#L98-L107), so such a token is accepted a moment later, while a new token from the same issuer would be rejected in the same way. Once the token's age reaches the age guard, the next rejection discards it.
 
 A `403` is handled as it is today. It means the token is valid but is not allowed to make that request, so a new token would not help. The SDK returns the error and keeps the token. A `401` that does not say the token was rejected is handled the same way. [Handling a 401](#handling-a-401) lists which `401` responses count.
 
@@ -230,7 +230,7 @@ flowchart TD
     young -- "Yes" --> keep401(["Keep the token. Return the 401 error"])
     young -- "No" --> discard["Discard the rejected token"]
     discard --> state
-    resp -- "Token rejected again" --> err401(["Discard that token if it is older than the age guard. Return the 401 error"])
+    resp -- "Token rejected again" --> err401(["Discard that token if its age has reached the age guard. Return the 401 error"])
     resp -- "Anything else" --> done(["Return the response or error"])
 ```
 
@@ -428,7 +428,7 @@ discardIfPastAgeGuard(used):
 | A background refresh fails, and half the remaining time leaves the cutoff or less | Keeps using the current token until it expires. It makes no further background attempt for that token. |
 | The token exchange fails in Case 3 | Every call waiting on that exchange fails with the SDK's authentication error, as today. The next call starts a new exchange. |
 | A `401` says the token was rejected, and the token was received within the age guard | Keeps the token and returns the `401` error. Nothing is resent and no token request is made. |
-| A `401` says the token was rejected, and the token is older than the age guard | Discards the token that was sent, waits for a new one and resends the request once. If the token exchange fails, the call returns the authentication error. If the resent request is rejected in the same way, the SDK returns the `401` error, and keeps the new token while it is within its age guard. |
+| A `401` says the token was rejected, and the token's age is at or above the age guard | Discards the token that was sent, waits for a new one and resends the request once. If the token exchange fails, the call returns the authentication error. If the resent request is rejected in the same way, the SDK returns the `401` error, and keeps the new token while it is within its age guard. |
 | Any other `401`, a `403` or any other error | Keeps the token and handles the error as today. |
 | A setting is outside its accepted values | Client creation fails with a validation error. In Java, credentials passed with a single request are checked when that request is made, and the request fails. |
 
@@ -473,13 +473,13 @@ The OAuth specifications allow for this. A server may expire a token early, so a
 - Any other `401` keeps the token and is returned as it is today, and so is a `403`. A new token would not help there.
   - OpenFGA sends three other error codes with a `401`, and none of them starts this path. `bearer_token_missing` means the request arrived without a token. `unauthenticated` means a pre-shared key did not match. `forbidden` means access control denied the call. The API documents `403` for that last case, and a server without the fix for [openfga/openfga#3435](https://github.com/openfga/openfga/issues/3435) answers `401`.
   - A gateway in front of OpenFGA can answer `401` for a reason of its own, such as a missing API key. Such a response has neither signal.
-- The SDK keeps a token it received within the age guard (see [Token state](#token-state)) and returns the `401` error, with no token request and no resend. The age is measured by the SDK as `now - receivedAt`. A token older than the age guard is discarded.
+- The SDK keeps a token it received within the age guard (see [Token state](#token-state)) and returns the `401` error, with no token request and no resend. The age is measured by the SDK as `now - receivedAt` when the `401` arrives. A token whose age is at or above the age guard is discarded.
 - The SDK discards the cached token only if it is still the token that was sent with the rejected request. If another call has already replaced it, the SDK keeps the new token, so parallel `401` responses cannot throw away a token that was just fetched.
 - The call is then in Case 3, so it waits for the shared token exchange. If another call has already stored a new token, the call is in Case 1 instead and uses that token without waiting.
 - If that token exchange fails, the call returns the SDK's authentication error and does not resend the request.
 - Otherwise the SDK resends the request once. If the resent request is rejected in the same way, the SDK returns the `401` error. The new token is normally still within its age guard, so the SDK keeps it. A request is never resent twice. This resend is separate from the SDK's retries for `429` and `5xx`. It does not count against the retry limit (`maxRetry`), and it also happens when that limit is `0`. The first send and the resend each keep their own retries, so one API call sends at most `2 x (maxRetry + 1)` requests to OpenFGA.
 - Resending is safe for writes as well as reads, because OpenFGA authenticates a request before it runs it. A request answered with `401` was not executed.
-- A call that started in Case 3 has just fetched its token, so that token is within its age guard. If OpenFGA rejects it, the call returns the `401` and does not fetch another token.
+- A call that started in Case 3 has just fetched its token, so that token is usually still within its age guard when the `401` arrives. In that case the call returns the `401` and does not fetch another token. If the request took long enough for the token to reach its age guard, for example 15 seconds for a token with `expires_in` of 60, the same rule applies as for any other call, so the token is discarded and the request is resent once.
 
 ## Telemetry
 
@@ -509,36 +509,41 @@ Every SDK covers these with a clock the test controls.
 1. Before the refresh point, calls use the cached token and make no token request.
 2. At the refresh point, the call returns at once with the current token and one background exchange starts. Later calls use the new token.
 3. The refresh point is sampled once per token and lies inside the jitter range.
-4. A background refresh fails while the token is valid. No call fails, and the next attempt is at half the remaining time.
-5. After a failed refresh, no retry starts inside the cutoff, and calls keep using the token until it expires.
-6. With no token or an expired one, the call waits. If the exchange fails, the call gets the authentication error and the next call starts a new exchange.
-7. Many concurrent calls at the refresh point make one token request.
-8. Many concurrent calls with no token make one token request and share its result or its error.
-9. One waiting call is cancelled. The others still get the token.
-10. A token request that never answers times out, and the next call can start a new exchange. In JS and Go with no timeout configured, each attempt times out after 10 seconds. In Python, Java and .NET, the existing timeout applies.
-11. Token request retries are unchanged in each SDK. The same errors are retried, the same number of times, with the same back-off, and `Retry-After` is handled as today, for an exchange in the foreground and in the background.
-12. A token exchange that fails before `start` returns (in JS, an async function that throws before its first await) clears its record. A Case 3 call that started it gets the error, a Case 2 call that started it returns the current token, and the next call can start a new exchange.
-13. On a `401` that says a token older than the age guard was rejected, the token is discarded, a new one is fetched and the request is resent once. Each signal is tested, an OpenFGA error code such as `invalid_claims` and the `WWW-Authenticate` header with `invalid_token`.
-14. On a `401` that says a token within the age guard was rejected, the token is kept and the `401` is returned. No token request is made and nothing is resent. This covers a call that started in Case 3.
-15. A second rejection is returned. The new token is kept while it is within its age guard. Nothing is sent a third time.
-16. Parallel rejections of one token cause one exchange and do not discard a newer token.
-17. A call whose new token is rejected does not receive that same token again.
-18. A `403` keeps the token, and so does a `401` with neither signal. That covers a `401` with the code `forbidden`, `bearer_token_missing` or `unauthenticated`, and a `401` with no body. No token request is made and nothing is resent.
-19. A ratio below `0.5` or above `0.9` is rejected, and so is a ratio that is not a number.
-20. A jitter ratio below `0` or above `0.4` is rejected, and so is one that is not a number.
-21. A cutoff below `0` is rejected. In JS and Python, where the type allows it, so is a cutoff that is not a whole number. In Java and the Spring Boot starter, a negative `Duration` is rejected, and so is one with a part smaller than a second, such as `500ms`.
-22. The values at the ends of each range are accepted. These are a ratio of `0.5` and of `0.9`, a jitter ratio of `0` and of `0.4`, and a cutoff of `0`.
-23. A setting that is left out uses its default, and leaving out the whole group uses all three defaults.
-24. A ratio and a jitter ratio that add up to more than `0.9` are accepted, and the refresh point never passes `0.9` of the lifetime.
-25. An invalid value fails when the client is created, with the error that SDK uses for an invalid configuration value. In Java, an invalid value in credentials passed with a single request fails that request.
-26. A failed background refresh raises nothing in the application, and the process can exit without closing the client.
-27. A token exchange that ends without a token, in the foreground or in the background, adds one to `fga-client.credentials.request.failed`, however many attempts it made, and nothing to `fga-client.credentials.request`. An exchange whose first attempt fails and whose retry succeeds adds one to `fga-client.credentials.request` and nothing to `fga-client.credentials.request.failed`. Python logs a warning through its logger, and JS calls `console.warn` with the error and the time left before the token expires. Go, Java and .NET log nothing new.
-28. The resend after a rejected token still happens when `maxRetry` is `0`, and it does not use up the retry budget of either send.
-29. The issuer returns the same token at the refresh point. Calls keep using it until it expires, and no API call fails.
-30. A token response without `expires_in`, or with `0`, is handled as that SDK handles it today.
-31. Java: two credentials objects for different identities, passed with single requests, never share a token or a token exchange. Two credentials objects that differ only in their `tokenRefreshConfig` share one token, refreshed with the settings of the one used first.
-32. Python async: `close()` cancels a running background refresh and waits for it. A cancelled exchange clears its record, so the next call starts a new one. A background refresh that fails with no caller waiting logs no `Task exception was never retrieved`.
-33. Python sync: after a fork, the child process starts with a new lock and no running exchange.
+4. The buffer is `min(30, expires_in / 2)` seconds. A token with `expires_in` of 3600, 60 and 20 gets a buffer of 30, 30 and 10 seconds, a usable lifetime of 3570, 30 and 10 seconds, and an age guard of 30, 15 and 5 seconds.
+5. Expiry is measured from when the SDK received the token response, not from when it sent the request. With a token request that takes 5 seconds and `expires_in` of 3600, `expiresAt` is 3570 seconds after the response arrived.
+6. A background refresh fails while the token is valid. No call fails, and the next attempt is at half the remaining time.
+7. After a failed refresh, no retry starts inside the cutoff, and calls keep using the token until it expires.
+8. With no token or an expired one, the call waits. If the exchange fails, the call gets the authentication error and the next call starts a new exchange.
+9. A background refresh is still running when the token expires. Calls made after expiry wait for that exchange and do not start another. If it succeeds they use the new token. If it fails they get the authentication error.
+10. Many concurrent calls at the refresh point make one token request.
+11. Many concurrent calls with no token make one token request and share its result or its error.
+12. One waiting call is cancelled. The others still get the token.
+13. A token request that never answers times out, and the next call can start a new exchange. In JS and Go with no timeout configured, each attempt times out after 10 seconds. In Python, Java and .NET, the existing timeout applies.
+14. Token request retries are unchanged in each SDK. The same errors are retried, the same number of times, with the same back-off, and `Retry-After` is handled as today, for an exchange in the foreground and in the background.
+15. A token exchange that fails before `start` returns (in JS, an async function that throws before its first await) clears its record. A Case 3 call that started it gets the error, a Case 2 call that started it returns the current token, and the next call can start a new exchange.
+16. On a `401` that says a token at or above the age guard was rejected, the token is discarded, a new one is fetched and the request is resent once. Each signal is tested, an OpenFGA error code such as `invalid_claims` and the `WWW-Authenticate` header with `invalid_token`.
+17. On a `401` that says a token within the age guard was rejected, the token is kept and the `401` is returned. No token request is made and nothing is resent. This covers a call that started in Case 3.
+18. The age guard boundary. A `401` for a token whose age is exactly the age guard discards the token and resends once. A token with `expires_in` of 60 is kept on such a `401` until it is 15 seconds old, and discarded after that.
+19. A token that OpenFGA rejects only because its `iat` is slightly in the future is kept on the `401`. A call made once OpenFGA's clock has caught up uses the same token and succeeds, with no extra token request.
+20. A second rejection is returned. The new token is kept while it is within its age guard. Nothing is sent a third time.
+21. Parallel rejections of one token cause one exchange and do not discard a newer token.
+22. A call whose new token is rejected does not receive that same token again.
+23. A `403` keeps the token, and so does a `401` with neither signal. That covers a `401` with the code `forbidden`, `bearer_token_missing` or `unauthenticated`, and a `401` with no body. No token request is made and nothing is resent.
+24. A ratio below `0.5` or above `0.9` is rejected, and so is a ratio that is not a number.
+25. A jitter ratio below `0` or above `0.4` is rejected, and so is one that is not a number.
+26. A cutoff below `0` is rejected. In JS and Python, where the type allows it, so is a cutoff that is not a whole number. In Java and the Spring Boot starter, a negative `Duration` is rejected, and so is one with a part smaller than a second, such as `500ms`.
+27. The values at the ends of each range are accepted. These are a ratio of `0.5` and of `0.9`, a jitter ratio of `0` and of `0.4`, and a cutoff of `0`.
+28. A setting that is left out uses its default, and leaving out the whole group uses all three defaults.
+29. A ratio and a jitter ratio that add up to more than `0.9` are accepted, and the refresh point never passes `0.9` of the usable lifetime.
+30. An invalid value fails when the client is created, with the error that SDK uses for an invalid configuration value. In Java, an invalid value in credentials passed with a single request fails that request.
+31. A failed background refresh raises nothing in the application, and the process can exit without closing the client.
+32. A token exchange that ends without a token, in the foreground or in the background, adds one to `fga-client.credentials.request.failed`, however many attempts it made, and nothing to `fga-client.credentials.request`. An exchange whose first attempt fails and whose retry succeeds adds one to `fga-client.credentials.request` and nothing to `fga-client.credentials.request.failed`. Python logs a warning through its logger, and JS calls `console.warn` with the error and the time left before the token expires. Go, Java and .NET log nothing new.
+33. The resend after a rejected token still happens when `maxRetry` is `0`, and it does not use up the retry budget of either send.
+34. The issuer returns the same token at the refresh point. Calls keep using it until it expires, and no API call fails.
+35. A token response without `expires_in`, or with `0`, is handled as that SDK handles it today.
+36. Java: two credentials objects for different identities, passed with single requests, never share a token or a token exchange. Two credentials objects that differ only in their `tokenRefreshConfig` share one token, refreshed with the settings of the one used first.
+37. Python async: `close()` cancels a running background refresh and waits for it. A cancelled exchange clears its record, so the next call starts a new one. A background refresh that fails with no caller waiting logs no `Task exception was never retrieved`.
+38. Python sync: after a fork, the child process starts with a new lock and no running exchange.
 
 # Migration
 [migration]: #migration
@@ -571,12 +576,12 @@ The SDKs no longer use `TokenExpiryThresholdBufferInSec` and `TokenExpiryJitterI
 - A token used until it expires can still be rejected in its last moments. The buffer keeps the SDK's expiry up to 30 seconds before the issuer's, and OpenFGA allows no leeway when it checks a token's expiry. If the token response took longer than the buffer to arrive, or the machine's clock is behind the server's by more than what is left of the buffer, a call sent just before the SDK's expiry gets `401`. The SDK then handles it as a rejected token (see [Handling a 401](#handling-a-401)). This happens only when the token was not replaced before it expired, because a refresh failed or because no call arrived after the refresh point. A short token has a smaller buffer, so for it a smaller delay is enough. Today the SDKs treat a token as expired 10 seconds early in Go and at least 5 minutes early in the others.
 - The second attempt is slow on long-lived tokens. After a failed refresh, the next attempt comes at half the remaining time. For a 24-hour token at the default ratio that is 1.2 to 2.4 hours later, even if the token endpoint recovers after a minute. The current token stays valid throughout, so API calls are not affected.
 - No caller sees a failed background refresh. Today a failed token request fails an API call. With this change it does not, so a wrong secret or an unreachable issuer can go unnoticed until the token expires, unless the application watches `fga-client.credentials.request.failed` or, in Python and JS, the log.
-- A rejection that persists costs a little more than it does today. If OpenFGA keeps rejecting the token even when it is new, for example because the audience is wrong, calls made while the token is within its age guard send the request once and make no token request, as today. The first rejection after the age guard discards the token, gets a new one and resends the request. The new token is then kept for its own age guard. So a persistent rejection costs about one extra token request and one resend per age guard, at most every 30 seconds. Concurrent calls share token requests.
+- A rejection that persists costs a little more than it does today. If OpenFGA keeps rejecting the token even when it is new, for example because the audience is wrong, calls made while the token is within its age guard send the request once and make no token request, as today. The first rejection after the age guard discards the token, gets a new one and resends the request. The new token is then kept for its own age guard. So a persistent rejection costs about one extra token request and one resend per age guard. That is at most once every 30 seconds for a long-lived token, and more often for a short one, for example every 15 seconds for a token with `expires_in` of 60 and every 5 seconds for one with `expires_in` of 20. Concurrent calls share token requests.
 - A token revoked right after it was issued is not replaced at once. Within its age guard the SDK keeps it, so calls fail with `401` for up to 30 seconds (less for a short token) before a rejection discards it.
 - A rejection that carries neither signal is not recovered. If a gateway or another service in front of OpenFGA checks the token itself and answers `401` in its own format, without the `WWW-Authenticate` header, the SDK cannot tell that the token was rejected. It returns the error and keeps the token, as it does today, until the token reaches its refresh point.
 - Two valid tokens exist for longer. Getting a new token does not cancel the old one: the server accepts the old token until its own expiry. Today the SDK replaces a 24-hour token 5 to 10 minutes before it expires (10 seconds in Go), so both tokens are accepted for at most 10 minutes. With the default ratio it replaces the token after about 19.2 to 21.6 hours, so both are accepted for about 2.4 to 4.8 hours. No token lives longer than before. What changes is that a token the SDK has stopped using stays accepted for hours, which matters if that token has leaked, for example into a log.
 - An idle client does not refresh. If no API call arrives between the refresh point and expiry, the next call waits for a token exchange, as a first call does today.
-- An issuer that returns the same token again gives no runway. Some token endpoints, and caches in front of them, answer a token request with the token they issued earlier and the time it has left. The SDK stores that token again and sets the next refresh point inside the time that is left. With the defaults, a 24-hour token then costs 6 or 7 extra token requests, the last of them seconds apart. If the endpoint keeps returning the same token, it is replaced only when it expires, so the next call waits. No API call fails. Today JS, Python, Java and .NET request a token on every API call once such a token is inside the buffer.
+- An issuer that returns the same token again gives no runway. Some token endpoints, and caches in front of them, answer a token request with the token they issued earlier and the time it has left. The SDK stores that token again and sets the next refresh point inside the time that is left. With the defaults, the time left shrinks with each refresh, so the token requests come closer together, the last of them seconds apart. The count depends on jitter, request timing and how the endpoint rounds `expires_in`. Without jitter and with whole seconds, a 24-hour token costs about 13 extra token requests and a 1-hour token about 11. If the endpoint keeps returning the same token, it is replaced only when it expires, so the next call waits. No API call fails. Today JS, Python, Java and .NET request a token on every API call once such a token is inside the buffer.
 - There are six implementations to keep in step. The token logic is written by hand in each SDK, twice in Python, and the concurrency code differs per runtime.
 
 # Alternatives
