@@ -251,7 +251,10 @@ The behaviour described as one language-neutral block. [In each runtime](#in-eac
 //   now       the current time in UTC, read each time it is used
 //   handle    stands for one token exchange. It is created before the exchange
 //             starts, and it ends once, with the new access token or with an error.
-//   start f   run f without waiting for it to finish
+//   start f   run f without waiting for it to finish. Where a lock is used, f must
+//             not run on the caller's thread while the caller holds the lock.
+//             In single-threaded runtimes f may run up to its first suspension
+//             before start returns, and may end there.
 //   wait for  pause until that handle ends, then receive its token or its error
 //   on error  covers every way the work can stop early. That includes the exchange
 //             itself being cancelled (in Python, CancelledError is not an Exception).
@@ -276,12 +279,18 @@ getAccessToken():
     return wait for e
 
 // At most one exchange per client. Called with the lock held.
-// Always returns the handle of the running exchange.
+// Always returns the handle of the running exchange, or of the one it has just started.
 startOrJoinExchange():
-    if exchange is empty:
-        exchange = new handle                       // recorded before the work starts
-        start runExchange(exchange)
-    return exchange
+    if exchange is not empty:
+        return exchange
+    e = new handle
+    exchange = e                                    // recorded before the work starts
+    start runExchange(e)
+    // Return e, not the exchange field. The exchange can end before start returns,
+    // for example a JS async function that throws before its first await. By then
+    // it has already cleared the field, and its caller must still get the handle,
+    // which has ended with the error.
+    return e
 
 // Started, not called: the caller does not wait for it, and releases the lock at once.
 // It takes the lock itself only after the token request has ended, for a short step
@@ -460,25 +469,26 @@ Every SDK covers these with a clock the test controls.
 8. Many concurrent calls with no token make one token request and share its result or its error.
 9. One waiting call is cancelled. The others still get the token.
 10. A token request that never answers times out, and the next call can start a new exchange.
-11. On a `401` that says the token was rejected, the token is discarded, a new one is fetched and the request is resent once. Each signal is tested, an OpenFGA error code such as `invalid_claims` and the `WWW-Authenticate` header with `invalid_token`.
-12. A second rejection discards the new token and is returned. Nothing is sent a third time.
-13. Parallel rejections of one token cause one exchange and do not discard a newer token.
-14. A call whose new token is rejected does not receive that same token again.
-15. A `403` keeps the token, and so does a `401` with neither signal. That covers a `401` with the code `forbidden`, `bearer_token_missing` or `unauthenticated`, and a `401` with no body. No token request is made and nothing is resent.
-16. A ratio below `0.5` or above `0.9` is rejected, and so is a ratio that is not a number.
-17. A jitter ratio below `0` or above `0.4` is rejected, and so is one that is not a number.
-18. A cutoff below `0` is rejected. In JS and Python, where the type allows it, so is a cutoff that is not a whole number.
-19. The values at the ends of each range are accepted. These are a ratio of `0.5` and of `0.9`, a jitter ratio of `0` and of `0.4`, and a cutoff of `0`.
-20. A setting that is left out uses its default, and leaving out the whole group uses all three defaults.
-21. A ratio and a jitter ratio that add up to more than `0.9` are accepted, and the refresh point never passes `0.9` of the lifetime.
-22. An invalid value fails when the client is created, with the error that SDK uses for an invalid configuration value. In Java, an invalid value in credentials passed with a single request fails that request.
-23. A failed background refresh raises nothing in the application, and the process can exit without closing the client.
-24. The resend after a rejected token still happens when `maxRetry` is `0`, and it does not use up the retry budget of either send.
-25. The issuer returns the same token at the refresh point. Calls keep using it until it expires, and no API call fails.
-26. A token response without `expires_in`, or with `0`, is handled as that SDK handles it today.
-27. Java: two credentials objects for different identities, passed with single requests, never share a token or a token exchange. Two credentials objects that differ only in their `tokenRefreshConfig` share one token, refreshed with the settings of the one used first.
-28. Python async: `close()` cancels a running background refresh and waits for it. A cancelled exchange clears its record, so the next call starts a new one.
-29. Python sync: after a fork, the child process starts with a new lock and no running exchange.
+11. A token exchange that fails before `start` returns (in JS, an async function that throws before its first await) clears its record. A Case 3 call that started it gets the error, a Case 2 call that started it returns the current token, and the next call can start a new exchange.
+12. On a `401` that says the token was rejected, the token is discarded, a new one is fetched and the request is resent once. Each signal is tested, an OpenFGA error code such as `invalid_claims` and the `WWW-Authenticate` header with `invalid_token`.
+13. A second rejection discards the new token and is returned. Nothing is sent a third time.
+14. Parallel rejections of one token cause one exchange and do not discard a newer token.
+15. A call whose new token is rejected does not receive that same token again.
+16. A `403` keeps the token, and so does a `401` with neither signal. That covers a `401` with the code `forbidden`, `bearer_token_missing` or `unauthenticated`, and a `401` with no body. No token request is made and nothing is resent.
+17. A ratio below `0.5` or above `0.9` is rejected, and so is a ratio that is not a number.
+18. A jitter ratio below `0` or above `0.4` is rejected, and so is one that is not a number.
+19. A cutoff below `0` is rejected. In JS and Python, where the type allows it, so is a cutoff that is not a whole number.
+20. The values at the ends of each range are accepted. These are a ratio of `0.5` and of `0.9`, a jitter ratio of `0` and of `0.4`, and a cutoff of `0`.
+21. A setting that is left out uses its default, and leaving out the whole group uses all three defaults.
+22. A ratio and a jitter ratio that add up to more than `0.9` are accepted, and the refresh point never passes `0.9` of the lifetime.
+23. An invalid value fails when the client is created, with the error that SDK uses for an invalid configuration value. In Java, an invalid value in credentials passed with a single request fails that request.
+24. A failed background refresh raises nothing in the application, and the process can exit without closing the client.
+25. The resend after a rejected token still happens when `maxRetry` is `0`, and it does not use up the retry budget of either send.
+26. The issuer returns the same token at the refresh point. Calls keep using it until it expires, and no API call fails.
+27. A token response without `expires_in`, or with `0`, is handled as that SDK handles it today.
+28. Java: two credentials objects for different identities, passed with single requests, never share a token or a token exchange. Two credentials objects that differ only in their `tokenRefreshConfig` share one token, refreshed with the settings of the one used first.
+29. Python async: `close()` cancels a running background refresh and waits for it. A cancelled exchange clears its record, so the next call starts a new one.
+30. Python sync: after a fork, the child process starts with a new lock and no running exchange.
 
 # Migration
 [migration]: #migration
