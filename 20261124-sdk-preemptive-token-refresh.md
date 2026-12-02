@@ -317,7 +317,7 @@ startOrJoinExchange():
 // exchange whose result is already stored.
 runExchange(e):
     try:
-        // The existing token request and its retries, with a timeout per attempt.
+        // The existing token request and its retries, unchanged. Each attempt has a timeout.
         response   = request a token
         receivedAt = now                            // the response has just arrived
         with lock:
@@ -437,7 +437,7 @@ All six runtimes (Python has a sync and an async client) follow the same five ru
 
 1. A call that finds a fresh token takes no lock. Every change to the token, or to the record of the running exchange, is made under one lock per client, so all the values of a token always change together. They are one immutable object, and a change replaces the reference to it in a single step, so a call that reads without the lock gets one complete object, the old one or the new one. Go publishes the reference through `atomic.Pointer`, Java through an `AtomicReference`, .NET through a `volatile` field, and Python's sync client by rebinding one attribute. The SDK never holds the lock while it waits for a network call. JS and Python's async client run on one thread and need no lock.
 2. A client runs one token exchange at a time. However many calls arrive at once, the client sends one token request. Calls in Case 2 return at once with the cached token. Calls in Case 3 wait on the same exchange. Before it starts an exchange, the client checks the token again under the lock (double-checked locking), so a call that read an old token just before an exchange finished does not start another.
-3. Every token request has a timeout. Each attempt uses the SDK's configured timeout, or 10 seconds if none is set. The record of the running exchange is always cleared when it ends, so a token endpoint that never answers cannot block later exchanges. It is cleared in the same step that stores the new token or moves `refreshAt`. Otherwise a call whose new token was just rejected with `401` could join the exchange that fetched that token and receive it again. An exchange is recorded before it can end, so the record is never left pointing at a finished exchange.
+3. Every token request has a timeout. Python, Java and .NET already apply a timeout to each token request and keep it. In JS and Go, a token request made without a configured timeout has none today, so it gets a timeout of 10 seconds per attempt. Each SDK keeps its current retries for a token request unchanged, with the same retryable errors, retry count, back-off and handling of `Retry-After`. There is no deadline for the whole exchange, which is an [unresolved question](#unresolved-questions). The record of the running exchange is always cleared when it ends, so a token endpoint that never answers cannot block later exchanges for longer than its attempts and retries take. It is cleared in the same step that stores the new token or moves `refreshAt`. Otherwise a call whose new token was just rejected with `401` could join the exchange that fetched that token and receive it again. An exchange is recorded before it can end, so the record is never left pointing at a finished exchange.
 4. One caller giving up does not stop the exchange. If several calls are waiting for a token exchange and one of them is cancelled or times out, only that call stops waiting. The exchange continues and the other calls get its result.
 5. Background errors stay inside the SDK. They do not surface as unhandled promise rejections, unobserved task exceptions or `asyncio` task exceptions that were never retrieved. A background refresh also leaves no timer or non-daemon thread behind, so the application can shut down without closing the client.
 
@@ -506,28 +506,29 @@ Every SDK covers these with a clock the test controls.
 7. Many concurrent calls at the refresh point make one token request.
 8. Many concurrent calls with no token make one token request and share its result or its error.
 9. One waiting call is cancelled. The others still get the token.
-10. A token request that never answers times out, and the next call can start a new exchange.
-11. A token exchange that fails before `start` returns (in JS, an async function that throws before its first await) clears its record. A Case 3 call that started it gets the error, a Case 2 call that started it returns the current token, and the next call can start a new exchange.
-12. On a `401` that says a token older than the age guard was rejected, the token is discarded, a new one is fetched and the request is resent once. Each signal is tested, an OpenFGA error code such as `invalid_claims` and the `WWW-Authenticate` header with `invalid_token`.
-13. On a `401` that says a token within the age guard was rejected, the token is kept and the `401` is returned. No token request is made and nothing is resent. This covers a call that started in Case 3.
-14. A second rejection is returned. The new token is kept while it is within its age guard. Nothing is sent a third time.
-15. Parallel rejections of one token cause one exchange and do not discard a newer token.
-16. A call whose new token is rejected does not receive that same token again.
-17. A `403` keeps the token, and so does a `401` with neither signal. That covers a `401` with the code `forbidden`, `bearer_token_missing` or `unauthenticated`, and a `401` with no body. No token request is made and nothing is resent.
-18. A ratio below `0.5` or above `0.9` is rejected, and so is a ratio that is not a number.
-19. A jitter ratio below `0` or above `0.4` is rejected, and so is one that is not a number.
-20. A cutoff below `0` is rejected. In JS and Python, where the type allows it, so is a cutoff that is not a whole number.
-21. The values at the ends of each range are accepted. These are a ratio of `0.5` and of `0.9`, a jitter ratio of `0` and of `0.4`, and a cutoff of `0`.
-22. A setting that is left out uses its default, and leaving out the whole group uses all three defaults.
-23. A ratio and a jitter ratio that add up to more than `0.9` are accepted, and the refresh point never passes `0.9` of the lifetime.
-24. An invalid value fails when the client is created, with the error that SDK uses for an invalid configuration value. In Java, an invalid value in credentials passed with a single request fails that request.
-25. A failed background refresh raises nothing in the application, and the process can exit without closing the client.
-26. The resend after a rejected token still happens when `maxRetry` is `0`, and it does not use up the retry budget of either send.
-27. The issuer returns the same token at the refresh point. Calls keep using it until it expires, and no API call fails.
-28. A token response without `expires_in`, or with `0`, is handled as that SDK handles it today.
-29. Java: two credentials objects for different identities, passed with single requests, never share a token or a token exchange. Two credentials objects that differ only in their `tokenRefreshConfig` share one token, refreshed with the settings of the one used first.
-30. Python async: `close()` cancels a running background refresh and waits for it. A cancelled exchange clears its record, so the next call starts a new one. A background refresh that fails with no caller waiting logs no `Task exception was never retrieved`.
-31. Python sync: after a fork, the child process starts with a new lock and no running exchange.
+10. A token request that never answers times out, and the next call can start a new exchange. In JS and Go with no timeout configured, each attempt times out after 10 seconds. In Python, Java and .NET, the existing timeout applies.
+11. Token request retries are unchanged in each SDK. The same errors are retried, the same number of times, with the same back-off, and `Retry-After` is handled as today, for an exchange in the foreground and in the background.
+12. A token exchange that fails before `start` returns (in JS, an async function that throws before its first await) clears its record. A Case 3 call that started it gets the error, a Case 2 call that started it returns the current token, and the next call can start a new exchange.
+13. On a `401` that says a token older than the age guard was rejected, the token is discarded, a new one is fetched and the request is resent once. Each signal is tested, an OpenFGA error code such as `invalid_claims` and the `WWW-Authenticate` header with `invalid_token`.
+14. On a `401` that says a token within the age guard was rejected, the token is kept and the `401` is returned. No token request is made and nothing is resent. This covers a call that started in Case 3.
+15. A second rejection is returned. The new token is kept while it is within its age guard. Nothing is sent a third time.
+16. Parallel rejections of one token cause one exchange and do not discard a newer token.
+17. A call whose new token is rejected does not receive that same token again.
+18. A `403` keeps the token, and so does a `401` with neither signal. That covers a `401` with the code `forbidden`, `bearer_token_missing` or `unauthenticated`, and a `401` with no body. No token request is made and nothing is resent.
+19. A ratio below `0.5` or above `0.9` is rejected, and so is a ratio that is not a number.
+20. A jitter ratio below `0` or above `0.4` is rejected, and so is one that is not a number.
+21. A cutoff below `0` is rejected. In JS and Python, where the type allows it, so is a cutoff that is not a whole number.
+22. The values at the ends of each range are accepted. These are a ratio of `0.5` and of `0.9`, a jitter ratio of `0` and of `0.4`, and a cutoff of `0`.
+23. A setting that is left out uses its default, and leaving out the whole group uses all three defaults.
+24. A ratio and a jitter ratio that add up to more than `0.9` are accepted, and the refresh point never passes `0.9` of the lifetime.
+25. An invalid value fails when the client is created, with the error that SDK uses for an invalid configuration value. In Java, an invalid value in credentials passed with a single request fails that request.
+26. A failed background refresh raises nothing in the application, and the process can exit without closing the client.
+27. The resend after a rejected token still happens when `maxRetry` is `0`, and it does not use up the retry budget of either send.
+28. The issuer returns the same token at the refresh point. Calls keep using it until it expires, and no API call fails.
+29. A token response without `expires_in`, or with `0`, is handled as that SDK handles it today.
+30. Java: two credentials objects for different identities, passed with single requests, never share a token or a token exchange. Two credentials objects that differ only in their `tokenRefreshConfig` share one token, refreshed with the settings of the one used first.
+31. Python async: `close()` cancels a running background refresh and waits for it. A cancelled exchange clears its record, so the next call starts a new one. A background refresh that fails with no caller waiting logs no `Task exception was never retrieved`.
+32. Python sync: after a fork, the child process starts with a new lock and no running exchange.
 
 # Migration
 [migration]: #migration
@@ -542,11 +543,11 @@ The refresh itself is not a breaking change. It changes or removes no public API
 
 ## Fixes that come with the rewrite of the token code
 
-- In Go, the ratio and a buffer of up to 30 seconds replace the fixed 10-second buffer with no jitter. After a failed exchange, waiting calls no longer each send their own token request.
+- In Go, the ratio and a buffer of up to 30 seconds replace the fixed 10-second buffer with no jitter. After a failed exchange, waiting calls no longer each send their own token request. A token request gets a 10-second timeout per attempt when the application has not passed an HTTP client with a timeout. Today such a request uses Go's default HTTP client, which has no timeout.
 - In both Python clients, waiting calls no longer each send their own token request after a failed exchange. Expiry is no longer tracked in local time, which shifts by an hour at a daylight-saving change.
 - Java samples jitter once per token. Today it draws a new random value on every API call, so a busy client refreshes soon after the token enters its last 10 minutes, and the jitter does little to spread refreshes out. Java also stops rounding expiry down to whole seconds, which no other SDK does.
 - .NET samples jitter once per token, as Java does. It replaces the token and its expiry together. Today it writes them in two steps, and a call that reads between them sees a token with no expiry. An API call that is cancelled while it waits for a token stops waiting. Today it keeps waiting until the token exchange ends, because the SDK does not pass the call's cancellation token to the token code. Expiry uses UTC instead of local time. The token exchange no longer starts with `Task.Yield()`, which resumes on the caller's `SynchronizationContext` and can deadlock a `net48` or UI caller that blocks on `.Result`.
-- JS token requests go through the SDK's HTTP client, with a 10-second timeout per attempt. Before, when the application did not pass its own HTTP client, token requests used a default client with no timeout. Token requests now also carry the SDK's `User-Agent`. They do not carry the default headers set in `baseOptions`. Those headers are meant for the OpenFGA API and can include a credential for a gateway in front of it, and the token issuer is usually a different server.
+- JS token requests go through the SDK's HTTP client, with a 10-second timeout per attempt when no timeout is configured. Before, when the application did not pass its own HTTP client, token requests used a default client with no timeout. Token requests now also carry the SDK's `User-Agent`. They do not carry the default headers set in `baseOptions`. Those headers are meant for the OpenFGA API and can include a credential for a gateway in front of it, and the token issuer is usually a different server.
 
 ## The old buffer constants
 
@@ -615,3 +616,6 @@ Some of these projects also stop using a token a fixed margin before it expires.
 2. How should a failed background refresh be reported? No SDK has a counter for failed token requests today, because a failed token request has always failed an API call. Logging differs between the SDKs. Python uses the standard `logging` module. Go and Java print only in a debug mode. JS prints a console warning in one place, and .NET prints nothing. The proposal is a new counter for failed token requests in all five SDKs, separate from `fga-client.credentials.request` so that the existing counter keeps its meaning, and a warning through whatever each SDK prints with today. That is the `logging` module in Python, `console.warn` in JS, and the debug output in Go and Java when it is switched on. .NET prints nothing today, so it gets the counter only. The alternative is the counter alone. The counter's name is still to be chosen.
 3. **Resolved by the age guard.** A call that starts in Case 3 has just fetched its token, so the token is normally still within its age guard when the `401` arrives, and the SDK returns the `401` without another token request or a resend (see [Handling a 401](#handling-a-401)). Only a request that takes longer than the age guard discards the token and is resent once, as for any other call. The original question follows. Should a call that starts in Case 3 use the `401` path? The `401` path exists for a cached token that was revoked, or that expired on the server before the SDK expected. A call in Case 3 has just fetched its token. If OpenFGA rejects that token, the proposal still discards it, fetches another and resends the request, although one more new token is unlikely to be accepted either. The alternative is to return the `401` straight away when the rejected token was fetched by the same call. A call that keeps getting `401` would then make one token request and send one request to OpenFGA, instead of two of each.
 4. Should .NET token requests stop carrying the application's default headers? The .NET SDK sends token requests through the same HTTP client as API requests, so every header an application sets in `DefaultHeaders` is also sent to the token issuer. The other four SDKs send token requests with a short fixed set of headers and none of the application's. Default headers are meant for the OpenFGA API and can include a credential for a gateway in front of it. The proposal is that .NET token requests keep the `User-Agent` and drop the rest, in the release that ships this change. An application that relies on one of those headers reaching the token issuer would have to change. The alternative is to leave .NET as it is and decide this outside this RFC.
+5. Should a token exchange have an overall deadline? Each attempt has a timeout, but an exchange also includes the SDK's retries and the waits between them, and those waits follow `Retry-After` where the SDK honours it. An issuer that answers slowly, or asks the client to wait, can therefore hold Case 3 calls for a long time. This RFC keeps each SDK's retries as they are and sets no overall deadline until this is decided.
+   - For a deadline: it bounds how long a Case 3 call can wait on one exchange, whatever the SDK's retry settings are. It gives one worst-case wait that can be documented the same way in all five SDKs. It clears the record of the running exchange sooner, so a later call can start a fresh exchange instead of waiting on one that is stuck in retries.
+   - Against a deadline: an exchange that ends before the issuer's `Retry-After` has passed lets the next call start a new exchange sooner than the issuer asked, which adds load to an issuer that is already slow or struggling. A default short enough to help a fast issuer can cut off a slow one that would have answered. It is one more value to choose, and it overlaps with the per-attempt timeout and each SDK's retry count, so the three have to be documented together.
