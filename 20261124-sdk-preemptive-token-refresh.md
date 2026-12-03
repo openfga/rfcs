@@ -87,7 +87,7 @@ Application developers who use client credentials are the ones affected. The API
 
 The ratio plus the jitter never passes `0.9`. If the two settings add up to more than that, the SDK draws the jitter from a smaller range, `0` to `0.9` minus the ratio, so refresh points stay spread over that range and do not collect at `0.9`. That is why the jitter stops at `0.4`. The lowest ratio is `0.5`, so a larger jitter could never be used in full. With a ratio of `0.9` there is no room left, and jitter has no effect.
 
-The cutoff applies only to retries. The first background refresh of a token always starts at its refresh point. After a failed refresh the SDK tries again at half the remaining time, so each retry comes closer to the token's expiry. Without a limit the retries would follow each other ever faster in the token's last seconds. The cutoff stops them before that. With the default of 60, the SDK makes no retry in the last 60 seconds of a token's life. For example, if a refresh fails with 3 minutes left, the SDK retries with 90 seconds left. If that also fails, the next retry would come with 45 seconds left. That is inside the cutoff, so the SDK makes no further attempt and uses the token until it expires. With `0`, retries continue until the token expires.
+The cutoff applies only to retries. The first background refresh of a token always starts at its refresh point. After a failed refresh the SDK tries again at half the remaining time, so each retry comes closer to the token's expiry. Without a limit the retries would follow each other ever faster in the token's last seconds. The cutoff stops them before that. With the default of 60, the SDK makes no retry in the last 60 seconds of a token's life. For example, if a refresh fails with 3 minutes left, the SDK retries with 90 seconds left. If that also fails, the next retry would come with 45 seconds left. That is inside the cutoff, so the SDK makes no further attempt and uses the token until it expires. The SDK checks the cutoff again when a call is about to start a retry. If no API call arrives until the token is inside the cutoff, the retry is not made either. With `0`, retries continue until the token expires.
 
 The two ratios accept any number in their range, with no limit on decimal places. A limit would protect nothing that the range check does not, and checking decimal places on floating-point numbers is unreliable. A ratio that is not a number (NaN) is rejected, and so is a cutoff that is not a whole number.
 
@@ -180,7 +180,7 @@ With the defaults, a token of 630 seconds (10.5 minutes) or less gets one attemp
 
 ## Token state
 
-The SDK keeps five values together: the access token, `receivedAt`, `refreshAt`, `expiresAt` and the age guard. It replaces them as one atomic update, so a reader always gets values that belong to the same token.
+The SDK keeps six values together: the access token, `receivedAt`, `refreshAt`, `expiresAt`, the age guard and whether the next attempt is a retry. It replaces them as one atomic update, so a reader always gets values that belong to the same token.
 
 When a token exchange returns a token with lifetime `T`, and its response arrives at `receivedAt`:
 
@@ -212,7 +212,7 @@ Every API call finds the token in one of three cases.
 | Case | When | What the call does |
 |---|---|---|
 | Case 1 (fresh) | `now < refreshAt` | Uses the token. |
-| Case 2 (refresh due) | `refreshAt <= now < expiresAt` | Uses the token straight away. If no token exchange is running, it also starts one in the background. The call does not wait for it. |
+| Case 2 (refresh due) | `refreshAt <= now < expiresAt` | Uses the token straight away. If no token exchange is running, it also starts one in the background, unless that would be a retry inside the cutoff. The call does not wait for it. |
 | Case 3 (no usable token) | First call, token discarded after a `401`, or `now >= expiresAt` | Waits for a token exchange, starting one if none is running. If the exchange fails, the call fails with the SDK's authentication error, as it does today. |
 
 The SDK does nothing between calls. It has no timer, so an idle client makes no token requests and has nothing to stop when the application exits. Creating a client still makes no network call.
@@ -223,7 +223,9 @@ flowchart TD
         recheck{"Read the token again. Token state now?"}
         recheck -- "Case 1: another call has just stored a fresh token" --> pickL["Take the cached token for this call"]
         recheck -- "Case 2: refresh due" --> pick2["Take the cached token for this call"]
-        pick2 --> running{"Is a token exchange already running?"}
+        pick2 --> late{"Is the next attempt a retry, with the token inside the cutoff?"}
+        late -- "Yes" --> skip["Start nothing. Set refreshAt to expiresAt"]
+        late -- "No" --> running{"Is a token exchange already running?"}
         running -- "No" --> bg["Start a background token exchange. Do not wait for it"]
         running -- "Yes" --> join2["Leave it running. Do not wait for it"]
         recheck -- "Case 3: no usable token" --> join3["Join the running token exchange or start one"]
@@ -244,6 +246,7 @@ flowchart TD
     pickL --> send
     bg --> send
     join2 --> send
+    skip --> send
     fetched --> send
     send --> resp{"OpenFGA response?"}
     resp -- "Anything else" --> done(["Return the response or error"])
@@ -291,7 +294,7 @@ The behaviour described as one language-neutral block. [In each runtime](#in-eac
 
 ```
 // Client credentials only. Kept per client:
-//   token     { accessToken, receivedAt, refreshAt, expiresAt, ageGuard }. Empty until the first exchange,
+//   token     { accessToken, receivedAt, refreshAt, expiresAt, ageGuard, isRetry }. Empty until the first exchange,
 //             then always replaced as one atomic update.
 //   exchange  the handle of the token exchange that is running, if any
 //   lock      One lock per client. Every write to token or exchange is made under it.
@@ -325,7 +328,12 @@ getAccessToken():
         if t is not empty and now < t.refreshAt:    // Case 1: a new token was just stored
             return t.accessToken
         if t is not empty and now < t.expiresAt:    // Case 2: refresh due
-            startOrJoinExchange()                   // not waited for
+            if t.isRetry and retryInsideCutoff(t, now):
+                // The retry became due inside the cutoff before a call could start it.
+                // Start nothing; later calls stay on the path without the lock until expiry.
+                deferRefreshUntilExpiry(t)
+            else:
+                startOrJoinExchange()               // not waited for
             return t.accessToken
         e = startOrJoinExchange()                   // Case 3: no usable token
 
@@ -395,7 +403,21 @@ storeNewToken(response, receivedAt):
               receivedAt,
               refreshAt: receivedAt + usableLifetime * effectiveRatio,
               expiresAt: receivedAt + usableLifetime,
-              ageGuard:  min(30 seconds, usableLifetime / 2) }
+              ageGuard:  min(30 seconds, usableLifetime / 2),
+              isRetry:   false }
+
+// Whether a retry at the given instant is inside the cutoff.
+retryInsideCutoff(t, retryAt):
+    return t.expiresAt - retryAt <= tokenRefreshConfig.cutoffInSec
+
+// Called with the lock held when no further background retry will be made for t.
+deferRefreshUntilExpiry(t):
+    token = { t.accessToken,
+              t.receivedAt,
+              refreshAt: t.expiresAt,
+              expiresAt: t.expiresAt,
+              t.ageGuard,
+              isRetry: true }
 
 // After a failed exchange. Called with the lock held.
 backOff():
@@ -404,15 +426,15 @@ backOff():
         return                                      // no valid token to keep
     // Keep the token and try again at half the remaining time.
     next = now + (t.expiresAt - now) / 2
-    // No retry in the last tokenRefreshConfig.cutoffInSec seconds. Setting refreshAt to
-    // expiresAt keeps calls on the path without the lock (Case 1) until expiry.
-    if t.expiresAt - next <= tokenRefreshConfig.cutoffInSec:
-        next = t.expiresAt
-    token = { t.accessToken,
-              t.receivedAt,
-              refreshAt: next,
-              expiresAt: t.expiresAt,
-              t.ageGuard }
+    if retryInsideCutoff(t, next):
+        deferRefreshUntilExpiry(t)
+    else:
+        token = { t.accessToken,
+                  t.receivedAt,
+                  refreshAt: next,
+                  expiresAt: t.expiresAt,
+                  t.ageGuard,
+                  isRetry: true }
 
 // Every API request.
 sendToOpenFGA(request):
@@ -553,7 +575,7 @@ Every SDK covers these with a clock the test controls.
 4. The buffer is `min(30, expires_in / 2)` seconds. A token with `expires_in` of 3600, 60 and 20 gets a buffer of 30, 30 and 10 seconds, a usable lifetime of 3570, 30 and 10 seconds, and an age guard of 30, 15 and 5 seconds.
 5. Expiry is measured from when the SDK received the token response, not from when it sent the request. With a token request that takes 5 seconds and `expires_in` of 3600, `expiresAt` is 3570 seconds after the response arrived.
 6. A background refresh fails while the token is valid. No call fails, and the next attempt is at half the remaining time.
-7. After a failed refresh, no retry starts inside the cutoff, and calls keep using the token until it expires.
+7. After a failed refresh, no retry starts inside the cutoff, and calls keep using the token until it expires. This includes a retry that falls due outside the cutoff when the first call after it comes inside the cutoff. That call starts no exchange. A first attempt that a call reaches only inside the cutoff still starts.
 8. With no token or an expired one, the call waits. If the exchange fails, the call gets the authentication error and the next call starts a new exchange.
 9. A background refresh is still running when the token expires. Calls made after expiry wait for that exchange and do not start another. If it succeeds they use the new token. If it fails they get the authentication error.
 10. Many concurrent calls at the refresh point make one token request.
