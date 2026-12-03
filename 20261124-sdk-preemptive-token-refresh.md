@@ -187,7 +187,7 @@ When a token exchange returns a token with lifetime `T`, and its response arrive
 - `buffer = min(30 seconds, T / 2)` and `usableLifetime = T - buffer`.
 - `expiresAt = receivedAt + usableLifetime`.
 - `refreshAt = receivedAt + usableLifetime * effectiveRatio`, where `effectiveRatio = tokenRefreshConfig.ratio + random(0, jitterRange)` is sampled once per token and `jitterRange = min(tokenRefreshConfig.jitterRatio, 0.9 - tokenRefreshConfig.ratio)`.
-- The lifetime comes only from `expires_in` in the token exchange response. Access tokens are opaque to the SDK and are never decoded.
+- The lifetime comes only from `expires_in` in the token exchange response. Access tokens are opaque to the SDK and are never decoded. The SDK does not read an `exp` claim even when the access token is a JWT. [RFC 6749, section 1.4](https://datatracker.ietf.org/doc/html/rfc6749#section-1.4) describes an access token as usually opaque to the client, and an issuer may issue tokens that are not JWTs, so decoding would work for some issuers and not others. `expires_in` is the field the token response defines for the lifetime, and because it is a duration, the SDK measures it on its own clock.
 - `expires_in` is optional in [RFC 6749, section 5.1](https://datatracker.ietf.org/doc/html/rfc6749#section-5.1), and the five SDKs handle a response without it, or with `0`, in different ways today. This RFC does not change that. Each SDK keeps its current behaviour for a missing or zero `expires_in`, and one shared behaviour is tracked in [openfga/sdk-generator#755](https://github.com/openfga/sdk-generator/issues/755).
 - `receivedAt` is the time the response arrives, read on the SDK's own clock. The SDK only measures a duration on that clock, `expires_in` seconds from `receivedAt`, so a constant difference between the SDK's clock and the server's does not move its expiry. Three things can still put the SDK's expiry after the moment OpenFGA treats the token as expired. The first is the time between the issuer setting the token's expiry and the response arriving, which includes the issuer's processing time and the network. The second is OpenFGA's clock running ahead of the issuer's, because the issuer sets the expiry on its clock and OpenFGA checks it on its own. The third is the SDK's clock being changed or drifting while the token is in use. OpenFGA allows no leeway when it checks a token's expiry, so without a buffer a call sent in that gap could get `401`. The buffer keeps the SDK's expiry before OpenFGA's as long as these together stay below the buffer. The [`401` handling](#handling-a-401) covers a token that still expires on the server first.
 - The buffer is at most 30 seconds. That follows gRPC-Go, which [subtracts 30 seconds from a token's expiry](https://github.com/grpc/grpc-go/blob/v1.85.0/credentials/jwt/token_file_call_creds.go#L177-L179) before it caches it, to allow for clock skew and server processing time, and so stops using the token 30 seconds early. gRPC-Go has no age guard. It is the source for the buffer only. That costs a long-lived token almost nothing, under 1% of a 1-hour token's life. A fixed 30 seconds would take all of a 30-second token's life and most of a 60-second one's, so the buffer is at most half the lifetime, and every token keeps half its life for use.
@@ -198,10 +198,12 @@ When a token exchange returns a token with lifetime `T`, and its response arrive
 | 300 (5 minutes) | 30 s | 270 s | 30 s |
 | 60 | 30 s | 30 s | 15 s |
 | 20 | 10 s | 10 s | 5 s |
+| 5 | 2.5 s | 2.5 s | 1.25 s |
 
 - `ageGuard = min(30 seconds, usableLifetime / 2)`. It has the same 30-second maximum as the buffer, so a token rejected for a small clock difference gets up to 30 seconds to become valid on the server before the SDK replaces it. For a reference point, Envoy's JWT filter allows [60 seconds of clock skew by default](https://www.envoyproxy.io/docs/envoy/latest/api-v3/extensions/filters/http/jwt_authn/v3/config.proto) when it checks `exp` and `nbf`. A short token cannot spend 30 seconds of its life waiting, so for a token that the SDK uses for less than a minute the age guard is half the usable lifetime. A 60-second token is used for 30 seconds and kept after a rejection for its first 15.
 - All five SDKs read the time in UTC, never in local time, so a time zone or daylight-saving change does not move the refresh point. If the machine's clock is set back, the SDK can treat an expired token as valid. The [`401` handling](#handling-a-401) covers that. [Alternatives](#alternatives) explains why the SDKs do not use a monotonic clock.
-- `refreshAt` and `expiresAt` keep the clock's full precision and are not rounded to whole seconds. Rounding would be one more rule for every SDK to match, and it would change nothing a user can see.
+- `receivedAt`, `refreshAt` and `expiresAt` are instants in UTC. `buffer`, `usableLifetime` and the age guard are durations. The SDK computes all of them in the runtime's own time types, at the fractional precision those types support, and does not round them to whole seconds. Halving is done on durations, not on integer seconds, so a token with `expires_in` of 5 gets a buffer of 2.5 seconds, not 2 or 3. Rounding would be one more rule for every SDK to match, and it would change nothing a user can see.
+- These derived values are not settings. The SDK computes them from `expires_in` and the clock, so they get no validation of their own, and this RFC adds no new check on `expires_in`. A missing or zero `expires_in` is handled as each SDK handles it today, as described above.
 
 ## On each API call
 
@@ -218,27 +220,36 @@ The SDK does nothing between calls. It has no timer, so an idle client makes no 
 ```mermaid
 flowchart TD
     call(["API call"]) --> state{"Token state?"}
-    state -- "Case 1: fresh" --> send["Send the request with the token"]
+    state -- "Case 1: fresh" --> pick["Take the cached token for this call"]
     state -- "Case 2: refresh due" --> running{"Is a token exchange already running?"}
     running -- "No" --> bg["Start a background token exchange. Do not wait for it"]
-    running -- "Yes" --> send
-    bg --> send
+    running -- "Yes" --> pick
+    bg --> pick
     state -- "Case 3: no usable token" --> wait["Wait for the token exchange. Start one if none is running"]
     wait --> got{"Token exchange succeeded?"}
-    got -- "Yes" --> send
     got -- "No" --> authErr(["Return the authentication error"])
+    got -- "Yes" --> fetched["The exchange has stored the new token. Take the fetched token for this call"]
+    pick --> send["Send the request with this call's token"]
+    fetched --> send
     send --> resp{"OpenFGA response?"}
-    resp -- "Token rejected, first time for this call" --> young{"Was the token received within the age guard?"}
-    young -- "Yes" --> keep401(["Keep the token. Return the 401 error"])
-    young -- "No" --> discard["Discard the rejected token"]
-    discard --> state
-    resp -- "Token rejected again" --> err401(["Discard that token if its age has reached the age guard. Return the 401 error"])
     resp -- "Anything else" --> done(["Return the response or error"])
+    resp -- "Token rejected" --> cached{"Is the sent token still the cached token?"}
+    cached -- "No, another call discarded or replaced it" --> again
+    cached -- "Yes" --> young{"Is its age below the age guard?"}
+    young -- "Yes" --> keep401(["Keep the token. Return the 401 error"])
+    young -- "No" --> discard["Discard the cached token"]
+    discard --> again["Get a token again, as any call does (Case 1, 2 or 3)"]
+    again --> got2{"Got a token?"}
+    got2 -- "No, the token exchange failed" --> authErr
+    got2 -- "Yes" --> resend["Resend the request once with that token"]
+    resend --> resp2{"OpenFGA response?"}
+    resp2 -- "Token rejected" --> err401(["Discard that token if it is still cached and its age has reached the age guard. Return the 401 error"])
+    resp2 -- "Anything else" --> done
 ```
 
 ## When a token exchange ends
 
-- It succeeds. The SDK stores the new token with its `refreshAt` and `expiresAt`. Calls that were waiting continue with it.
+- It succeeds. In one atomic step, the SDK clears the record of the running exchange and stores the access token, `receivedAt`, `refreshAt`, `expiresAt` and the age guard together. Calls that were waiting then continue with the new token.
 - It fails and the current token is still valid. The SDK keeps the token and moves `refreshAt` to half the remaining time: `now + (expiresAt - now) / 2`. No caller receives the error. The step is always a halving, whatever `tokenRefreshConfig.ratio` is set to. If that point falls inside the last `tokenRefreshConfig.cutoffInSec` seconds, the SDK does not retry. It sets `refreshAt` to `expiresAt`, so calls keep using the token, without taking the lock, until it expires.
 - It fails and there is no valid token. Every call waiting on that exchange fails with the SDK's authentication error. The next call starts a new exchange.
 
@@ -246,8 +257,9 @@ A failure is a network error, a timeout, or an error response from the token end
 
 ```mermaid
 flowchart TD
-    ended(["A token exchange ends"]) --> ok{"Succeeded?"}
-    ok -- "Yes" --> store["Store the new token with its refreshAt and expiresAt"]
+    ended(["A token exchange ends"]) --> clear["In one atomic step, clear the record of the running exchange"]
+    clear --> ok{"Succeeded?"}
+    ok -- "Yes" --> store["In the same step, store the access token, receivedAt, refreshAt, expiresAt and age guard together"]
     store --> go(["Waiting calls continue with the new token"])
     ok -- "No" --> valid{"Is the current token still valid?"}
     valid -- "Yes" --> room{"Does half the remaining time leave more than the cutoff?"}
@@ -307,8 +319,13 @@ getAccessToken():
 // At most one exchange per client. Called with the lock held.
 // Always returns the handle of the running exchange, or of the one it has just started.
 startOrJoinExchange():
-    if exchange is not empty:
-        return exchange                             // the handle of the running exchange
+    current = exchange                              // the handle of the running exchange, if any
+    if current is not empty:
+        // Join it. The field is read under the lock, so the exchange cannot clear it
+        // between this check and the return. Once the lock is released the exchange
+        // may end and clear the field, but the caller holds the handle itself, which
+        // still ends with the token or the error.
+        return current
     e = new handle
     exchange = e                                    // recorded before the work starts
     start runExchange(e)
@@ -550,6 +567,7 @@ Every SDK covers these with a clock the test controls.
 36. Java: two credentials objects for different identities, passed with single requests, never share a token or a token exchange. Two credentials objects that differ only in their `tokenRefreshConfig` share one token, refreshed with the settings of the one used first.
 37. Python async: `close()` cancels a running background refresh and waits for it. A cancelled exchange clears its record, so the next call starts a new one. A background refresh that fails with no caller waiting logs no `Task exception was never retrieved`.
 38. Python sync: after a fork, the child process starts with a new lock and no running exchange.
+39. Short tokens keep fractional durations. A token with `expires_in` of 5, received at 10.4 seconds on the test clock, gets a buffer of 2.5 seconds, a usable lifetime of 2.5 seconds, `expiresAt` at 12.9 seconds and an age guard of 1.25 seconds. With a ratio of `0.8` and a jitter ratio of `0`, `refreshAt` is at 12.4 seconds. None of these is rounded. A rejection at an age of 1.24 seconds keeps the token, and one at 1.25 seconds discards it.
 
 # Migration
 [migration]: #migration
