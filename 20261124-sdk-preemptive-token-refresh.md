@@ -202,8 +202,8 @@ When a token exchange returns a token with lifetime `T`, and its response arrive
 
 - `ageGuard = min(30 seconds, usableLifetime / 2)`. It has the same 30-second maximum as the buffer, so a token rejected for a small clock difference gets up to 30 seconds to become valid on the server before the SDK replaces it. For a reference point, Envoy's JWT filter allows [60 seconds of clock skew by default](https://www.envoyproxy.io/docs/envoy/latest/api-v3/extensions/filters/http/jwt_authn/v3/config.proto) when it checks `exp` and `nbf`. A short token cannot spend 30 seconds of its life waiting, so for a token that the SDK uses for less than a minute the age guard is half the usable lifetime. A 60-second token is used for 30 seconds and kept after a rejection for its first 15.
 - All five SDKs read the time in UTC, never in local time, so a time zone or daylight-saving change does not move the refresh point. If the machine's clock is set back, the SDK can treat an expired token as valid. The [`401` handling](#handling-a-401) covers that. [Alternatives](#alternatives) explains why the SDKs do not use a monotonic clock.
-- `receivedAt`, `refreshAt` and `expiresAt` are instants in UTC. `buffer`, `usableLifetime` and the age guard are durations. The SDK computes all of them in the runtime's own time types, at the fractional precision those types support, and does not round them to whole seconds. Halving is done on durations, not on integer seconds, so a token with `expires_in` of 5 gets a buffer of 2.5 seconds, not 2 or 3. Rounding would be one more rule for every SDK to match, and it would change nothing a user can see.
-- These derived values are not settings. The SDK computes them from `expires_in` and the clock, so they get no validation of their own, and this RFC adds no new check on `expires_in`. A missing or zero `expires_in` is handled as each SDK handles it today, as described above.
+- `receivedAt`, `refreshAt` and `expiresAt` are instants in UTC. `buffer`, `usableLifetime` and the age guard are durations. The SDK computes all of them in the runtime's own time types, at the resolution those types have (for example milliseconds in JS and nanoseconds in Go), and does not round them to whole seconds. A value finer than that resolution is not kept exactly. Halving is done on durations, not on integer seconds, so a token with `expires_in` of 5 gets a buffer of 2.5 seconds, not 2 or 3. Rounding would be one more rule for every SDK to match, and it would change nothing a user can see.
+- These derived values are not settings. The SDK computes them from `expires_in` and the clock, so this RFC adds no range check for them like the ones on the settings, and no new check on `expires_in`. A missing or zero `expires_in` is handled as each SDK handles it today, as described above. Errors that already happen stay, for example an `expires_in` too large for the runtime's date type, which fails the exchange (see `retire` in the [pseudocode](#pseudocode)).
 
 ## On each API call
 
@@ -219,26 +219,34 @@ The SDK does nothing between calls. It has no timer, so an idle client makes no 
 
 ```mermaid
 flowchart TD
+    subgraph case2 ["Case 2, one step under the lock"]
+        pick2["Take the cached token for this call"] --> running{"Is a token exchange already running?"}
+        running -- "No" --> bg["Start a background token exchange. Do not wait for it"]
+        running -- "Yes" --> join2["Leave it running. Do not wait for it"]
+    end
+    subgraph check ["One step under the lock"]
+        cached{"Is the sent token still the cached token?"}
+        cached -- "Yes" --> young{"Is its age below the age guard?"}
+        young -- "No" --> discard["Discard the cached token"]
+    end
     call(["API call"]) --> state{"Token state?"}
-    state -- "Case 1: fresh" --> pick["Take the cached token for this call"]
-    state -- "Case 2: refresh due" --> running{"Is a token exchange already running?"}
-    running -- "No" --> bg["Start a background token exchange. Do not wait for it"]
-    running -- "Yes" --> pick
-    bg --> pick
-    state -- "Case 3: no usable token" --> wait["Wait for the token exchange. Start one if none is running"]
+    state -- "Case 1: fresh" --> pick1["Take the cached token for this call"]
+    state -- "Case 2: refresh due" --> pick2
+    state -- "Case 3: no usable token" --> join3["Under the lock, join the running token exchange or start one"]
+    join3 --> wait["Release the lock and wait for that exchange"]
     wait --> got{"Token exchange succeeded?"}
     got -- "No" --> authErr(["Return the authentication error"])
-    got -- "Yes" --> fetched["The exchange has stored the new token. Take the fetched token for this call"]
-    pick --> send["Send the request with this call's token"]
+    got -- "Yes" --> fetched["The exchange has already stored the new token. Take the fetched token for this call"]
+    pick1 --> send["Send the request with this call's token"]
+    bg --> send
+    join2 --> send
     fetched --> send
     send --> resp{"OpenFGA response?"}
     resp -- "Anything else" --> done(["Return the response or error"])
-    resp -- "Token rejected" --> cached{"Is the sent token still the cached token?"}
-    cached -- "No, another call discarded or replaced it" --> again
-    cached -- "Yes" --> young{"Is its age below the age guard?"}
+    resp -- "Token rejected" --> cached
     young -- "Yes" --> keep401(["Keep the token. Return the 401 error"])
-    young -- "No" --> discard["Discard the cached token"]
-    discard --> again["Get a token again, as any call does (Case 1, 2 or 3)"]
+    cached -- "No, another call discarded or replaced it" --> again["Get a token again, as any call does (Case 1, 2 or 3)"]
+    discard --> again
     again --> got2{"Got a token?"}
     got2 -- "No, the token exchange failed" --> authErr
     got2 -- "Yes" --> resend["Resend the request once with that token"]
@@ -250,22 +258,27 @@ flowchart TD
 ## When a token exchange ends
 
 - It succeeds. In one atomic step, the SDK clears the record of the running exchange and stores the access token, `receivedAt`, `refreshAt`, `expiresAt` and the age guard together. Calls that were waiting then continue with the new token.
-- It fails and the current token is still valid. The SDK keeps the token and moves `refreshAt` to half the remaining time: `now + (expiresAt - now) / 2`. No caller receives the error. The step is always a halving, whatever `tokenRefreshConfig.ratio` is set to. If that point falls inside the last `tokenRefreshConfig.cutoffInSec` seconds, the SDK does not retry. It sets `refreshAt` to `expiresAt`, so calls keep using the token, without taking the lock, until it expires.
-- It fails and there is no valid token. Every call waiting on that exchange fails with the SDK's authentication error. The next call starts a new exchange.
+- It fails and the current token is still valid. In one atomic step, the SDK clears the record of the running exchange, keeps the token and moves `refreshAt` to half the remaining time: `now + (expiresAt - now) / 2`. No caller receives the error. The step is always a halving, whatever `tokenRefreshConfig.ratio` is set to. If that point falls inside the last `tokenRefreshConfig.cutoffInSec` seconds, the SDK does not retry. It sets `refreshAt` to `expiresAt`, so calls keep using the token, without taking the lock, until it expires.
+- It fails and there is no valid token. The SDK clears the record of the running exchange and leaves the token state as it is. Every call waiting on that exchange fails with the SDK's authentication error. The next call starts a new exchange.
 
 A failure is a network error, a timeout, or an error response from the token endpoint after the SDK's usual retries for that request. The SDK treats them all the same way.
 
 ```mermaid
 flowchart TD
-    ended(["A token exchange ends"]) --> clear["In one atomic step, clear the record of the running exchange"]
-    clear --> ok{"Succeeded?"}
-    ok -- "Yes" --> store["In the same step, store the access token, receivedAt, refreshAt, expiresAt and age guard together"]
-    store --> go(["Waiting calls continue with the new token"])
-    ok -- "No" --> valid{"Is the current token still valid?"}
-    valid -- "Yes" --> room{"Does half the remaining time leave more than the cutoff?"}
-    room -- "Yes" --> half(["Keep the token. Move refreshAt to half the remaining time. No caller sees the error"])
-    room -- "No" --> keep(["Keep the token until it expires. Make no further background attempt. No caller sees the error"])
-    valid -- "No" --> fail(["Waiting calls get the authentication error. The next call starts a new exchange"])
+    subgraph failStep ["One step under the lock: clear the record of the running exchange and back off"]
+        valid{"Is the current token still valid?"}
+        valid -- "Yes" --> room{"Does half the remaining time leave more than the cutoff?"}
+        room -- "Yes" --> half["Keep the token. Move refreshAt to half the remaining time"]
+        room -- "No" --> keep["Keep the token until it expires. Set refreshAt to expiresAt, so no further background attempt is made"]
+        valid -- "No" --> none["Leave the token state as it is"]
+    end
+    ended(["The token request ends, after its usual retries"]) --> ok{"Succeeded?"}
+    ok -- "Yes" --> store["One step under the lock: clear the record of the running exchange and store the access token, receivedAt, refreshAt, expiresAt and age guard together"]
+    store --> go(["End the exchange with the new token. Waiting calls continue with it"])
+    ok -- "No" --> valid
+    half --> quiet(["End the exchange with the error. No caller sees it"])
+    keep --> quiet
+    none --> fail(["End the exchange with the error. Waiting calls get the authentication error. The next call starts a new exchange"])
 ```
 
 ## Pseudocode
