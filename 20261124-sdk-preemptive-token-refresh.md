@@ -219,25 +219,29 @@ The SDK does nothing between calls. It has no timer, so an idle client makes no 
 
 ```mermaid
 flowchart TD
-    subgraph case2 ["Case 2, one step under the lock"]
-        pick2["Take the cached token for this call"] --> running{"Is a token exchange already running?"}
+    subgraph locked ["One step under the lock"]
+        recheck{"Read the token again. Token state now?"}
+        recheck -- "Case 1: another call has just stored a fresh token" --> pickL["Take the cached token for this call"]
+        recheck -- "Case 2: refresh due" --> pick2["Take the cached token for this call"]
+        pick2 --> running{"Is a token exchange already running?"}
         running -- "No" --> bg["Start a background token exchange. Do not wait for it"]
         running -- "Yes" --> join2["Leave it running. Do not wait for it"]
+        recheck -- "Case 3: no usable token" --> join3["Join the running token exchange or start one"]
     end
     subgraph check ["One step under the lock"]
         cached{"Is the sent token still the cached token?"}
         cached -- "Yes" --> young{"Is its age below the age guard?"}
         young -- "No" --> discard["Discard the cached token"]
     end
-    call(["API call"]) --> state{"Token state?"}
-    state -- "Case 1: fresh" --> pick1["Take the cached token for this call"]
-    state -- "Case 2: refresh due" --> pick2
-    state -- "Case 3: no usable token" --> join3["Under the lock, join the running token exchange or start one"]
+    call(["API call"]) --> state{"Is the token fresh (Case 1)? Read without the lock"}
+    state -- "Yes" --> pick1["Take the cached token for this call"]
+    state -- "No" --> recheck
     join3 --> wait["Release the lock and wait for that exchange"]
     wait --> got{"Token exchange succeeded?"}
     got -- "No" --> authErr(["Return the authentication error"])
     got -- "Yes" --> fetched["The exchange has already stored the new token. Take the fetched token for this call"]
     pick1 --> send["Send the request with this call's token"]
+    pickL --> send
     bg --> send
     join2 --> send
     fetched --> send
@@ -258,7 +262,7 @@ flowchart TD
 ## When a token exchange ends
 
 - It succeeds. In one atomic step, the SDK clears the record of the running exchange and stores the access token, `receivedAt`, `refreshAt`, `expiresAt` and the age guard together. Calls that were waiting then continue with the new token.
-- It fails and the current token is still valid. In one atomic step, the SDK clears the record of the running exchange, keeps the token and moves `refreshAt` to half the remaining time: `now + (expiresAt - now) / 2`. No caller receives the error. The step is always a halving, whatever `tokenRefreshConfig.ratio` is set to. If that point falls inside the last `tokenRefreshConfig.cutoffInSec` seconds, the SDK does not retry. It sets `refreshAt` to `expiresAt`, so calls keep using the token, without taking the lock, until it expires.
+- It fails and the current token is still valid. In one atomic step, the SDK clears the record of the running exchange, keeps the token and moves `refreshAt` to half the remaining time: `now + (expiresAt - now) / 2`. The token's `expiresAt` and the settings do not change. A Case 2 call that started or joined this background exchange does not wait on it and does not receive the error. It uses the token it took. A Case 3 call waiting on the exchange does receive it. Normally none is waiting here, because a call waits only when it found no usable token, but one can be if the machine's clock was set back while the exchange ran, so the token that was expired when the call joined looks valid again. The step is always a halving, whatever `tokenRefreshConfig.ratio` is set to. If that point falls inside the last `tokenRefreshConfig.cutoffInSec` seconds, the SDK does not retry. It sets `refreshAt` to `expiresAt`, so calls keep using the token, without taking the lock, until it expires.
 - It fails and there is no valid token. The SDK clears the record of the running exchange and leaves the token state as it is. Every call waiting on that exchange fails with the SDK's authentication error. The next call starts a new exchange.
 
 A failure is a network error, a timeout, or an error response from the token endpoint after the SDK's usual retries for that request. The SDK treats them all the same way.
@@ -268,17 +272,17 @@ flowchart TD
     subgraph failStep ["One step under the lock: clear the record of the running exchange and back off"]
         valid{"Is the current token still valid?"}
         valid -- "Yes" --> room{"Does half the remaining time leave more than the cutoff?"}
-        room -- "Yes" --> half["Keep the token. Move refreshAt to half the remaining time"]
-        room -- "No" --> keep["Keep the token until it expires. Set refreshAt to expiresAt, so no further background attempt is made"]
+        room -- "Yes" --> half["Keep the token and its expiresAt. Move this token's refreshAt to half its remaining time"]
+        room -- "No" --> keep["Keep the token and its expiresAt. Set this token's refreshAt to its expiresAt, so no further background attempt is made for it"]
         valid -- "No" --> none["Leave the token state as it is"]
     end
     ended(["The token request ends, after its usual retries"]) --> ok{"Succeeded?"}
     ok -- "Yes" --> store["One step under the lock: clear the record of the running exchange and store the access token, receivedAt, refreshAt, expiresAt and age guard together"]
     store --> go(["End the exchange with the new token. Waiting calls continue with it"])
     ok -- "No" --> valid
-    half --> quiet(["End the exchange with the error. No caller sees it"])
+    half --> quiet(["End the exchange with the error. Case 3 calls waiting on it get the authentication error. A Case 2 call that started or joined it does not wait on it, does not get the error and uses the token it took"])
     keep --> quiet
-    none --> fail(["End the exchange with the error. Waiting calls get the authentication error. The next call starts a new exchange"])
+    none --> fail(["End the exchange with the error. Case 3 calls waiting on it get the authentication error. The next call starts a new exchange"])
 ```
 
 ## Pseudocode
@@ -612,7 +616,7 @@ The SDKs no longer use `TokenExpiryThresholdBufferInSec` and `TokenExpiryJitterI
 - Short-lived tokens get one attempt by default. With the default ratio and cutoff, a token that lives 630 seconds (10.5 minutes) or less gets a single background refresh attempt. If it fails, the token is used until it expires, and the next call waits for a new one. A token longer than 1,230 seconds (20.5 minutes) has room for a second attempt. Between the two it depends on the jitter, and the longer the token, the more likely a second attempt is. A token of 20.5 minutes or less needs a lower ratio or cutoff to be sure of a second attempt.
 - A token used until it expires can still be rejected in its last moments. The buffer keeps the SDK's expiry up to 30 seconds before the issuer's, and OpenFGA allows no leeway when it checks a token's expiry. If the time the token response took to arrive, the amount by which OpenFGA's clock runs ahead of the issuer's and any setting back of the machine's clock add up to more than the buffer, a call sent just before the SDK's expiry can get `401`. The SDK then handles it as a rejected token (see [Handling a 401](#handling-a-401)). This happens only when the token was not replaced before it expired, because a refresh failed or because no call arrived after the refresh point. A short token has a smaller buffer, so for it a smaller delay is enough. Today the SDKs treat a token as expired 10 seconds early in Go and at least 5 minutes early in the others.
 - The second attempt is slow on long-lived tokens. After a failed refresh, the next attempt comes at half the remaining time. For a 24-hour token at the default ratio that is 1.2 to 2.4 hours later, even if the token endpoint recovers after a minute. The current token stays valid throughout, so API calls are not affected.
-- No caller sees a failed background refresh. Today a failed token request fails an API call. With this change it does not, so a wrong secret or an unreachable issuer can go unnoticed until the token expires, unless the application watches `fga-client.credentials.request.failed` or, in Python and JS, the log.
+- A Case 2 call that starts or joins a background refresh does not wait on it and never receives its error. It uses the token it took. Case 3 calls that are waiting on the same exchange do get the error (see [When a token exchange ends](#when-a-token-exchange-ends)), but while the token is valid there normally are none. Today a failed token request fails an API call. With this change a failed background refresh normally fails none, so a wrong secret or an unreachable issuer can go unnoticed until the token expires, unless the application watches `fga-client.credentials.request.failed` or, in Python and JS, the log.
 - A rejection that persists costs a little more than it does today. If OpenFGA keeps rejecting the token even when it is new, for example because the audience is wrong, calls made while the token is within its age guard send the request once and make no token request, as today. The first rejection after the age guard discards the token, gets a new one and resends the request. The new token is then kept for its own age guard. So a persistent rejection costs about one extra token request and one resend per age guard. That is at most once every 30 seconds for a long-lived token, and more often for a short one, for example every 15 seconds for a token with `expires_in` of 60 and every 5 seconds for one with `expires_in` of 20. Concurrent calls share token requests.
 - A recently received token rejected by OpenFGA is not replaced while it is within its age guard. For example, OpenFGA may no longer trust the key that signed it. The SDK keeps the token and returns the `401`, so calls can continue to fail during the guard, which lasts at most 30 seconds and less for short-lived tokens. On a first rejection at or after the guard, the SDK discards the token if it is still cached and tries to resend the request with another token. The replacement can also be rejected.
 - A rejection that carries neither signal is not recovered. If a gateway or another service in front of OpenFGA checks the token itself and answers `401` in its own format, without the `WWW-Authenticate` header, the SDK cannot tell that the token was rejected. It returns the error and keeps the token, as it does today, until the token reaches its refresh point.
