@@ -325,7 +325,7 @@ getAccessToken():
 
     with lock:
         t = token                                   // second check, under the lock
-        if t is not empty and now < t.refreshAt:    // Case 1: a new token was just stored
+        if t is not empty and now < t.refreshAt:    // Case 1: Valid token
             return t.accessToken
         if t is not empty and now < t.expiresAt:    // Case 2: refresh due
             if t.isRetry and retryInsideCutoff(t, now):
