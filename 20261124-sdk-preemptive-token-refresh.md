@@ -203,7 +203,7 @@ When a token exchange returns a token with lifetime `T`, and its response arrive
 - `ageGuard = min(30 seconds, usableLifetime / 2)`. It has the same 30-second maximum as the buffer, so a token rejected for a small clock difference gets up to 30 seconds to become valid on the server before the SDK replaces it. For a reference point, Envoy's JWT filter allows [60 seconds of clock skew by default](https://www.envoyproxy.io/docs/envoy/latest/api-v3/extensions/filters/http/jwt_authn/v3/config.proto) when it checks `exp` and `nbf`. A short token cannot spend 30 seconds of its life waiting, so for a token that the SDK uses for less than a minute the age guard is half the usable lifetime. A 60-second token is used for 30 seconds and kept after a rejection for its first 15.
 - All five SDKs read the time in UTC, never in local time, so a time zone or daylight-saving change does not move the refresh point. If the machine's clock is set back, the SDK can treat an expired token as valid. The [`401` handling](#handling-a-401) covers that. [Alternatives](#alternatives) explains why the SDKs do not use a monotonic clock.
 - `receivedAt`, `refreshAt` and `expiresAt` are instants in UTC. `buffer`, `usableLifetime` and the age guard are durations. The SDK computes all of them in the runtime's own time types, at the resolution those types have (for example milliseconds in JS and nanoseconds in Go), and does not round them to whole seconds. A value finer than that resolution is not kept exactly. Halving is done on durations, not on integer seconds, so a token with `expires_in` of 5 gets a buffer of 2.5 seconds, not 2 or 3. Rounding would be one more rule for every SDK to match, and it would change nothing a user can see.
-- These derived values are not settings. The SDK computes them from `expires_in` and the clock, so this RFC adds no range check for them like the ones on the settings, and no new check on `expires_in`. A missing or zero `expires_in` is handled as each SDK handles it today, as described above. Errors that already happen stay, for example an `expires_in` too large for the runtime's date type, which fails the exchange (see `retire` in the [pseudocode](#pseudocode)).
+- These derived values are not settings. The SDK computes them from `expires_in` and the clock, so this RFC adds no range check for them like the ones on the settings, and no new check on `expires_in`. A missing or zero `expires_in` is handled as each SDK handles it today, as described above. Errors that already happen stay, for example an `expires_in` too large for the runtime's date type, which fails the exchange like any other failure (see `runExchange` in the [pseudocode](#pseudocode)).
 
 ## On each API call
 
@@ -362,8 +362,10 @@ runExchange(e):
         response   = request a token
         receivedAt = now                            // the response has just arrived
         with lock:
-            retire(e)
+            // Store first. If storing fails, the record still holds e, so no other
+            // exchange can start before the error path below retires e and backs off.
             storeNewToken(response, receivedAt)
+            retire(e)
         end e with response.access_token
     on error:
         with lock:
@@ -374,10 +376,9 @@ runExchange(e):
         end e with the error
 
 // Called with the lock held. Clears the record only if it still holds this handle.
-// The check matters in one case. If storeNewToken fails (for example because
-// expires_in is too large for the runtime's date type), runExchange has already
-// called retire(e) once, and its error path calls it again. Between the two, another
-// API call may have started a new exchange, and its record must stay.
+// runExchange calls it once, in the same step that stores the new token or backs off,
+// so the record always holds e here. The check is a safeguard, so that clearing can
+// never remove the record of a newer exchange.
 retire(e):
     if exchange is e:
         exchange = empty
@@ -585,6 +586,7 @@ Every SDK covers these with a clock the test controls.
 37. Python async: `close()` cancels a running background refresh and waits for it. A cancelled exchange clears its record, so the next call starts a new one. A background refresh that fails with no caller waiting logs no `Task exception was never retrieved`.
 38. Python sync: after a fork, the child process starts with a new lock and no running exchange.
 39. Short tokens keep fractional durations. A token with `expires_in` of 5, received at 10.4 seconds on the test clock, gets a buffer of 2.5 seconds, a usable lifetime of 2.5 seconds, `expiresAt` at 12.9 seconds and an age guard of 1.25 seconds. With a ratio of `0.8` and a jitter ratio of `0`, `refreshAt` is at 12.4 seconds. None of these is rounded. A rejection at an age of 1.24 seconds keeps the token, and one at 1.25 seconds discards it.
+40. A token response that the SDK cannot store, for example one whose `expires_in` is too large for the runtime's date type, fails the exchange like any other failure. The record of the exchange is cleared only in the step that backs off, so until then a Case 2 call starts no second exchange. The current token keeps its `expiresAt` and gets the usual back-off. SDKs where storing cannot fail skip this test.
 
 # Migration
 [migration]: #migration
