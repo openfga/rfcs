@@ -527,10 +527,10 @@ The SDK counts every successful token exchange, in the foreground or in the back
 
 All five SDKs get a new counter, `fga-client.credentials.request.failed`, for failed token requests, in the foreground or in the background. It is separate from `fga-client.credentials.request`, so the existing counter keeps its meaning. One increment is one exchange that ends without a token, after all of its retries. An attempt that fails and is then retried successfully adds nothing to it. This is the same per-exchange meaning as `fga-client.credentials.request`, which adds one for each exchange that returns a token.
 
-A failed background refresh is also logged where the SDK already has a way to log.
+A failed background refresh is logged once per exchange where the SDK already has a way to log. A failed foreground exchange is not logged, because the call that waited on it receives the error.
 
-- Python logs a warning through its existing logger.
-- JS calls `console.warn` for each failed attempt, with the error and the time left before the current token expires.
+- Python logs a warning through its existing logger when the exchange ends without a token.
+- JS calls `console.warn` with the error and the time left before the current token expires when the exchange ends without a token.
 - Go, Java and .NET add no new log. Go and Java print only in a debug mode today, and .NET prints nothing, so these SDKs report a failed refresh through the counter only.
 
 ## Where the changes land
@@ -577,7 +577,7 @@ Every SDK covers these with a clock the test controls.
 29. A ratio and a jitter ratio that add up to more than `0.9` are accepted, and the refresh point never passes `0.9` of the usable lifetime.
 30. An invalid value fails when the client is created, with the error that SDK uses for an invalid configuration value. In Java, an invalid value in credentials passed with a single request fails that request.
 31. A failed background refresh raises nothing in the application, and the process can exit without closing the client.
-32. A token exchange that ends without a token, in the foreground or in the background, adds one to `fga-client.credentials.request.failed`, however many attempts it made, and nothing to `fga-client.credentials.request`. An exchange whose first attempt fails and whose retry succeeds adds one to `fga-client.credentials.request` and nothing to `fga-client.credentials.request.failed`. Python logs a warning through its logger, and JS calls `console.warn` with the error and the time left before the token expires. Go, Java and .NET log nothing new.
+32. A token exchange that ends without a token, in the foreground or in the background, adds one to `fga-client.credentials.request.failed`, however many attempts it made, and nothing to `fga-client.credentials.request`. An exchange whose first attempt fails and whose retry succeeds adds one to `fga-client.credentials.request` and nothing to `fga-client.credentials.request.failed`. For a background exchange that ends without a token, Python logs a warning through its logger once per exchange, and JS calls `console.warn` with the error and the time left before the token expires once per exchange. A failed foreground exchange is not logged, because the call that waited on it receives the error. Go, Java and .NET log nothing new.
 33. The resend after a rejected token still happens when `maxRetry` is `0`, and it does not use up the retry budget of either send.
 34. At the refresh point, the issuer returns the access token the SDK already holds, with an `expires_in` equal to the time that token has left. The SDK stores it as a new token, with `receivedAt`, `refreshAt`, `expiresAt` and the age guard taken from that response. Calls keep sending it without waiting, and no call fails because of the refresh.
 35. A token response without `expires_in`, or with `0`, is handled as that SDK handles it today.
