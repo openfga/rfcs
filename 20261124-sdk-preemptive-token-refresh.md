@@ -33,7 +33,7 @@ The client-credentials configuration gets three optional settings, in one group.
 - Buffer: `min(30 seconds, lifetime / 2)`. The SDK stops using a token this long before the lifetime ends.
 - Usable lifetime: the lifetime minus the buffer.
 - Expiry (`expiresAt`): the time at which the SDK stops using a token. It is `receivedAt` plus the usable lifetime.
-- Age guard: `min(30 seconds, usable lifetime / 2)`. A token whose age, `now - receivedAt`, is below the age guard is kept when OpenFGA rejects it. See [Handling a 401](#handling-a-401).
+- Age guard: `min(30 seconds, usable lifetime / 2)`. A token whose age, `now - receivedAt`, is at least 0 and below the age guard is kept when OpenFGA rejects it. A negative age means the machine's clock was set back after the token arrived, and such a token is not kept. See [Handling a 401](#handling-a-401).
 - Refresh point (`refreshAt`): the time from which the SDK tries to replace a token that is still valid.
 - Background refresh: a token exchange started by an API call that does not wait for it (Case 2).
 - Case 1, Case 2 and Case 3: the three states an API call can find the token in.
@@ -201,7 +201,7 @@ When a token exchange returns a token with lifetime `T`, and its response arrive
 | 5 | 2.5 s | 2.5 s | 1.25 s |
 
 - `ageGuard = min(30 seconds, usableLifetime / 2)`. It has the same 30-second maximum as the buffer, so a token rejected for a small clock difference gets up to 30 seconds to become valid on the server before the SDK replaces it. For a reference point, Envoy's JWT filter allows [60 seconds of clock skew by default](https://www.envoyproxy.io/docs/envoy/latest/api-v3/extensions/filters/http/jwt_authn/v3/config.proto) when it checks `exp` and `nbf`. A short token cannot spend 30 seconds of its life waiting, so for a token that the SDK uses for less than a minute the age guard is half the usable lifetime. A 60-second token is used for 30 seconds and kept after a rejection for its first 15.
-- All five SDKs read the time in UTC, never in local time, so a time zone or daylight-saving change does not move the refresh point. If the machine's clock is set back, the SDK can treat an expired token as valid. The [`401` handling](#handling-a-401) covers that. [Alternatives](#alternatives) explains why the SDKs do not use a monotonic clock.
+- All five SDKs read the time in UTC, never in local time, so a time zone or daylight-saving change does not move the refresh point. If the machine's clock is set back, the SDK can treat an expired token as valid. The [`401` handling](#handling-a-401) covers that. If the clock is set back to before the token's `receivedAt`, its age is negative, and a rejection discards it. [Alternatives](#alternatives) explains why the SDKs do not use a monotonic clock.
 - `receivedAt`, `refreshAt` and `expiresAt` are instants in UTC. `buffer`, `usableLifetime` and the age guard are durations. The SDK computes all of them in the runtime's own time types, at the resolution those types have (for example milliseconds in JS and nanoseconds in Go), and does not round them to whole seconds. A value finer than that resolution is not kept exactly. Halving is done on durations, not on integer seconds, so a token with `expires_in` of 5 gets a buffer of 2.5 seconds, not 2 or 3. Rounding would be one more rule for every SDK to match, and it would change nothing a user can see.
 - These derived values are not settings. The SDK computes them from `expires_in` and the clock, so this RFC adds no range check for them like the ones on the settings, and no new check on `expires_in`. A missing or zero `expires_in` is handled as each SDK handles it today, as described above. Errors that already happen stay, for example an `expires_in` too large for the runtime's date type, which fails the exchange like any other failure (see `runExchange` in the [pseudocode](#pseudocode)).
 
@@ -232,7 +232,7 @@ flowchart TD
     end
     subgraph check ["One step under the lock"]
         cached{"Is the sent token still the cached token?"}
-        cached -- "Yes" --> young{"Is its age below the age guard?"}
+        cached -- "Yes" --> young{"Is its age at least 0 and below the age guard?"}
         young -- "No" --> discard["Discard the cached token"]
     end
     call(["API call"]) --> state{"Is the token fresh (Case 1)? Read without the lock"}
@@ -258,7 +258,7 @@ flowchart TD
     got2 -- "No, the token exchange failed" --> authErr
     got2 -- "Yes" --> resend["Resend the request once with that token"]
     resend --> resp2{"OpenFGA response?"}
-    resp2 -- "Token rejected" --> err401(["Discard that token if it is still cached and its age has reached the age guard. Return the 401 error"])
+    resp2 -- "Token rejected" --> err401(["Discard that token if it is still cached and its age is negative or has reached the age guard. Return the 401 error"])
     resp2 -- "Anything else" --> done
 ```
 
@@ -476,8 +476,10 @@ discardIfPastAgeGuard(used):
         // A token stored since is kept, and the request can be resent with it.
         if t is empty or t.accessToken != used:
             return true
-        // The token was received within its age guard: keep it.
-        if now - t.receivedAt < t.ageGuard:
+        // The token was received within its age guard: keep it. A negative age means
+        // the clock was set back after the token arrived, so the token is not kept.
+        age = now - t.receivedAt
+        if 0 <= age < t.ageGuard:
             return false
         token = empty
         return true
@@ -491,7 +493,7 @@ discardIfPastAgeGuard(used):
 | A background refresh fails, and half the remaining time leaves the cutoff or less | Keeps using the current token until it expires. It makes no further background attempt for that token. |
 | The token exchange fails in Case 3 | Every call waiting on that exchange fails with the SDK's authentication error, as today. The next call starts a new exchange. |
 | A `401` says the token was rejected, and the token was received within the age guard | Keeps the token and returns the `401` error. Nothing is resent and no token request is made. |
-| A `401` says the token was rejected, and the token's age is at or above the age guard | Discards the token that was sent, waits for a new one and resends the request once. If the token exchange fails, the call returns the authentication error. If the resent request is rejected in the same way, the SDK returns the `401` error, and keeps the new token while it is within its age guard. |
+| A `401` says the token was rejected, and the token's age is at or above the age guard, or negative | Discards the token that was sent, waits for a new one and resends the request once. If the token exchange fails, the call returns the authentication error. If the resent request is rejected in the same way, the SDK returns the `401` error, and keeps the new token while it is within its age guard. |
 | Any other `401`, a `403` or any other error | Keeps the token and handles the error as today. |
 | A setting is outside its accepted values | Client creation fails with a validation error. In Java, credentials passed with a single request are checked when that request is made, and the request fails. |
 
@@ -536,7 +538,7 @@ The OAuth specifications allow for this. A server may expire a token early, so a
 - Any other `401` keeps the token and is returned as it is today, and so is a `403`. A new token would not help there.
   - OpenFGA sends three other error codes with a `401`, and none of them starts this path. `bearer_token_missing` means the request arrived without a token. `unauthenticated` means a pre-shared key did not match. `forbidden` means access control denied the call. The API documents `403` for that last case, and a server without the fix for [openfga/openfga#3435](https://github.com/openfga/openfga/issues/3435) answers `401`.
   - A gateway in front of OpenFGA can answer `401` for a reason of its own, such as a missing API key. Such a response has neither signal.
-- The SDK keeps a token it received within the age guard (see [Token state](#token-state)) and returns the `401` error, with no token request and no resend. The age is measured by the SDK as `now - receivedAt` when the `401` arrives. A token whose age is at or above the age guard is discarded.
+- The SDK keeps a token it received within the age guard (see [Token state](#token-state)) and returns the `401` error, with no token request and no resend. The age is measured by the SDK as `now - receivedAt` when the `401` arrives. A token whose age is at or above the age guard is discarded, and so is one whose age is negative because the clock was set back after it arrived.
 - The SDK discards the cached token only if it is still the token that was sent with the rejected request. If another call has already replaced it, the SDK keeps the new token, so parallel `401` responses cannot throw away a token that was just fetched.
 - The call is then in Case 3, so it waits for the shared token exchange. If another call has already stored a new token, the call is in Case 1 instead and uses that token without waiting.
 - If that token exchange fails, the call returns the SDK's authentication error and does not resend the request.
@@ -609,6 +611,7 @@ Every SDK covers these with a clock the test controls.
 38. Python sync: after a fork, the child process starts with a new lock and no running exchange.
 39. Short tokens keep fractional durations. A token with `expires_in` of 5, received at 10.4 seconds on the test clock, gets a buffer of 2.5 seconds, a usable lifetime of 2.5 seconds, `expiresAt` at 12.9 seconds and an age guard of 1.25 seconds. With a ratio of `0.8` and a jitter ratio of `0`, `refreshAt` is at 12.4 seconds. None of these is rounded. A rejection at an age of 1.24 seconds keeps the token, and one at 1.25 seconds discards it.
 40. A token response that the SDK cannot store, for example one whose `expires_in` is too large for the runtime's date type, fails the exchange like any other failure. The record of the exchange is cleared only in the step that backs off, so until then a Case 2 call starts no second exchange. The current token keeps its `expiresAt` and gets the usual back-off. SDKs where storing cannot fail skip this test.
+41. The test clock is set back to before a token's `receivedAt`. A `401` that says the token was rejected discards it, a new token is fetched and the request is resent once, as in test 16.
 
 # Migration
 [migration]: #migration
