@@ -438,8 +438,8 @@ backOff():
 
 // Every API request.
 sendToOpenFGA(request):
-    used     = getAccessToken()
-    response = send(request, used)                  // existing retries for 429 and 5xx unchanged
+    accessToken = getAccessToken()
+    response    = send(request, accessToken)        // existing retries for 429 and 5xx unchanged
     if not tokenRejected(response):
         return response                             // includes any other 401
 
@@ -448,12 +448,12 @@ sendToOpenFGA(request):
     // The call waits for the token exchange (Case 3). If the exchange fails,
     // the call ends here with that authentication error.
     // If another call has already stored a new token, that token is used (Case 1).
-    if not discardIfPastAgeGuard(used):
+    if not discardIfPastAgeGuard(accessToken):
         return response
-    used     = getAccessToken()
-    response = send(request, used)                  // sent a second time, once
+    accessToken = getAccessToken()
+    response    = send(request, accessToken)        // sent a second time, once
     if tokenRejected(response):
-        discardIfPastAgeGuard(used)                 // the new token is normally still within its age guard
+        discardIfPastAgeGuard(accessToken)          // the new token is normally still within its age guard
     return response                                 // a second rejection goes to the caller
 
 // True only for a 401 that says the token itself was rejected.
@@ -469,12 +469,12 @@ tokenRejected(response):
     return response has a WWW-Authenticate Bearer header with error="invalid_token"
 
 // Returns true when the request should be resent with another token.
-discardIfPastAgeGuard(used):
+discardIfPastAgeGuard(accessToken):
     with lock:
         t = token
         // Another call has already discarded or replaced the token that was sent.
         // A token stored since is kept, and the request can be resent with it.
-        if t is empty or t.accessToken != used:
+        if t is empty or t.accessToken != accessToken:
             return true
         // The token was received within its age guard: keep it. A negative age means
         // the clock was set back after the token arrived, so the token is not kept.
