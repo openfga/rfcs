@@ -524,6 +524,9 @@ The SDKs no longer use `TokenExpiryThresholdBufferInSec` and `TokenExpiryJitterI
 # Prior Art
 [prior-art]: #prior-art
 
+<details>
+<summary>Prior art and how other OAuth clients take token expiry</summary>
+
 No standard says when a client should replace a token that is still valid. [RFC 6749](https://datatracker.ietf.org/doc/html/rfc6749), [RFC 6750](https://datatracker.ietf.org/doc/html/rfc6750), [RFC 9700](https://datatracker.ietf.org/doc/html/rfc9700), the [OAuth 2.1 draft](https://datatracker.ietf.org/doc/html/draft-ietf-oauth-v2-1) and the [FAPI 2.0 Security Profile](https://openid.net/specs/fapi-security-profile-2_0-final.html) do not cover it. Open-source projects fall into two groups.
 
 The first group refreshes at a fraction of the lifetime.
@@ -564,6 +567,8 @@ Background for [Unresolved question 5](#unresolved-questions). The first six row
 | [SpiceDB client](https://github.com/authzed/grpcutil/blob/9968d92209a5ad66cb24b0f42f0cdb4f2f930ee7/dial_opts.go#L133-L141) | Sends a fixed key it is given | No token exchange |
 
 Authlib and oauth4webapi also contain code for an API to validate the JWT access tokens it receives ([Authlib](https://github.com/authlib/authlib/blob/804c9ccd1657c2e95c913acd1bf352595d5d905d/authlib/oauth2/rfc9068/token_validator.py), [oauth4webapi](https://github.com/panva/oauth4webapi/blob/71dcfe26a3d361bb958fd5909dbf88747b605f38/src/index.ts#L6486-L6491)). That is the receiving server reading the token, not the client reading its own.
+
+</details>
 
 # Unresolved Questions
 [unresolved-questions]: #unresolved-questions
