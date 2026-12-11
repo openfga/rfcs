@@ -194,29 +194,6 @@ Every API call finds the token in one of three cases.
 
 The SDK does nothing between calls. It has no timer, so an idle client makes no token requests and has nothing to stop when the application exits. Creating a client still makes no network call.
 
-```mermaid
-flowchart TD
-    api(["API call"]) --> state{"Token state?"}
-    state -- "Case 1: fresh" --> send["Send the request with this call's token"]
-    state -- "Case 2: refresh due" --> late{"Retry inside the cutoff, or an exchange already running?"}
-    late -- "Yes: start nothing" --> send
-    late -- "No" --> bg["Start a background token exchange. The call does not wait for it"]
-    bg --> send
-    state -- "Case 3: no usable token" --> wait["Wait for the running token exchange, or start one"]
-    wait -- "Exchange failed" --> authErr(["Return the authentication error"])
-    wait -- "Token received" --> send
-    send --> resp{"Is it a rejected-token 401?"}
-    resp -- "No" --> done(["Return the response or error"])
-    resp -- "Yes" --> age{"Token already replaced, or its age negative or at least the age guard?"}
-    age -- "No" --> keep(["Keep the token. Return the 401"])
-    age -- "Yes" --> discard["Discard the token if it is still the cached one. Get a token again"]
-    discard -- "Exchange failed" --> authErr
-    discard -- "Got a token" --> resend["Resend the request once"]
-    resend --> resp2{"Is it a rejected-token 401?"}
-    resp2 -- "No" --> done
-    resp2 -- "Yes" --> second(["Apply the age check again. Return the 401"])
-```
-
 ## What the SDK does in each situation
 
 A failure is a network error, a timeout, or an error response from the token endpoint after the SDK's usual retries for that request, and the SDK treats them all the same way. A Case 2 call never receives the error from an exchange it started or joined, because it does not wait on it. A Case 3 call waiting on the exchange does. With a token that is still valid, one can be waiting only if the clock was set back while the exchange ran.
@@ -226,9 +203,11 @@ A failure is a network error, a timeout, or an error response from the token end
 | A token exchange succeeds | In one atomic step, clears the record of the running exchange and stores the access token, `receivedAt`, `refreshAt`, `expiresAt` and the age guard together. Calls that were waiting continue with the new token. |
 | A background refresh fails, and half the remaining time leaves more than the cutoff | Clears the record of the running exchange, keeps using the current token and its `expiresAt`, and moves `refreshAt` to `now + (expiresAt - now) / 2`. No API call is affected. |
 | A background refresh fails, and half the remaining time leaves the cutoff or less | Keeps using the current token until it expires. Sets `refreshAt` to `expiresAt`, so it makes no further background attempt for that token. |
+| A retry has come due, and the first call after it arrives inside the cutoff | That call starts no exchange and uses the current token. Sets `refreshAt` to `expiresAt`, so no further background attempt is made for that token. |
 | The token exchange fails in Case 3 | Clears the record of the running exchange and leaves the token state as it is. Every call waiting on that exchange fails with the SDK's authentication error, as today. The next call starts a new exchange. |
 | A `401` says the token was rejected, and the token was received within the age guard | Keeps the token and returns the `401` error. Nothing is resent and no token request is made. |
 | A `401` says the token was rejected, and the token's age is at or above the age guard, or negative | Discards the token that was sent, waits for a new one and resends the request once. If the token exchange fails, the call returns the authentication error. If the resent request is rejected in the same way, the SDK returns the `401` error, and keeps the new token while it is within its age guard. |
+| A `401` says the token was rejected, but another call has already discarded or replaced that token | Discards nothing. The call gets a token again, either the newer token another call stored or the result of the shared exchange, and resends the request once. |
 | Any other `401`, a `403` or any other error | Keeps the token and handles the error as today. |
 | A setting is outside its accepted values | Client creation fails with a validation error. |
 
