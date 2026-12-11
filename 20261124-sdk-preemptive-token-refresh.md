@@ -469,6 +469,8 @@ The refresh itself is not a breaking change. It changes or removes no public API
 - Tokens are requested at 80 to 90% of the usable lifetime (the lifetime minus a buffer of up to 30 seconds) instead of 5 to 10 minutes before expiry (10 seconds in Go). For a 24-hour token that is about 35 requests a month per always-on instance instead of about 30. For a token of 5 minutes or less, JS, Python, Java and .NET make one request per 80 to 90% of a usable lifetime instead of one per API call.
 - A failed token exchange no longer fails an API call while the current token is valid.
 - A `401` that says the token was rejected is retried once with a new token, unless the token was received within the age guard.
+- JS and Go token requests get a timeout of 10 seconds per attempt when none is configured. Today they have none.
+- Token requests send the SDK's User-Agent and no longer send the default headers set for API calls (like baseOptions.headers in JS). Those headers can hold a credential meant for a gateway in front of OpenFGA, so they no longer go to the token issuer. An application that relied on one of them reaching the issuer, for example because a gateway in front of the issuer requires it, would need to send it another way.
 
 ## The old buffer constants
 
