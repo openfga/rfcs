@@ -192,6 +192,8 @@ Every API call finds the token in one of three cases.
 | Case 2 (refresh due) | `refreshAt <= now < expiresAt` | Uses the token straight away. If no token exchange is running, it also starts one in the background, unless that would be a retry inside the cutoff. The call does not wait for it. |
 | Case 3 (no usable token) | First call, token discarded after a `401`, or `now >= expiresAt` | Waits for a token exchange, starting one if none is running. If the exchange fails, the call fails with the SDK's authentication error, as it does today. |
 
+A streamed call takes its token when it starts and keeps it until the stream ends. A refresh during the stream does not affect it, and the next call uses the new token. The API executor (the SDK's raw request method) sends requests like any other API call.
+
 The SDK does nothing between calls. It has no timer, so an idle client makes no token requests and has nothing to stop when the application exits. Creating a client still makes no network call.
 
 ## What the SDK does in each situation
@@ -455,7 +457,12 @@ Every SDK covers these with a clock the test controls.
 25. A token response without `expires_in`, or with `0`, is handled as that SDK handles it today.
 26. Short tokens keep fractional durations. A token with `expires_in` of 5, received at 10.4 seconds on the test clock, gets a buffer of 2.5 seconds, a usable lifetime of 2.5 seconds, `expiresAt` at 12.9 seconds and an age guard of 1.25 seconds. With a ratio of `0.8` and a jitter ratio of `0`, `refreshAt` is at 12.4 seconds. None of these is rounded. A rejection at an age of 1.24 seconds keeps the token, and one at 1.25 seconds discards it.
 27. A token response that the SDK cannot store, for example one whose `expires_in` is too large for the runtime's date type, fails the exchange like any other failure. The record of the exchange is cleared only in the step that backs off, so until then a Case 2 call starts no second exchange. The current token keeps its `expiresAt` and gets the usual back-off. SDKs where storing cannot fail skip this test.
-28. The test clock is set back to before a token's `receivedAt`. A `401` that says the token was rejected discards it, a new token is fetched and the request is resent once, as in test 13.
+28. A streamed call in Case 1, 2 and 3 gets its token like a non-streamed call. A Case 2 refresh does not delay the stream.
+29. A background refresh starts or finishes while a long stream is open. The stream keeps the token it started with, and the next call uses the new token.
+30. A streamed `401` whose body carries code `16` keeps the token and is not resent, if [Unresolved question 6](#unresolved-questions) is accepted as proposed.
+31. A request through the API executor (the SDK's raw request method) without streaming follows Cases 1 to 3. A `401` that says the token was rejected is resent once, and the resend does not count against `maxRetry`.
+32. A request through the API executor with streaming is excluded from `401` recovery, like other streamed calls, if [Unresolved question 6](#unresolved-questions) is accepted as proposed.
+33. The test clock is set back to before a token's `receivedAt`. A `401` that says the token was rejected discards it, a new token is fetched and the request is resent once, as in test 13.
 
 </details>
 
