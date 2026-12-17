@@ -3,7 +3,7 @@
 - Name: Preemptive background token refresh in the OpenFGA SDKs
 - Start Date: 2026-11-24
 - Author(s): [@cluelessno1](https://github.com/cluelessno1)
-- Status: Draft <!-- Acceptable values: Draft, Approved, On Hold, Superseded -->
+- Status: Approved
 - RFC Pull Request: https://github.com/openfga/rfcs/pull/42
 - Relevant Issues: [openfga/java-sdk#388](https://github.com/openfga/java-sdk/issues/388), [openfga/java-sdk#389](https://github.com/openfga/java-sdk/pull/389), [openfga/openfga#3435](https://github.com/openfga/openfga/issues/3435), [openfga/sdk-generator#755](https://github.com/openfga/sdk-generator/issues/755)
 - Supersedes: N/A
