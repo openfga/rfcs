@@ -568,6 +568,8 @@ Authlib and oauth4webapi also contain code for an API to validate the JWT access
    - For: it bounds how long a Case 3 call can wait on one exchange, whatever the SDK's retry settings are.
    - Against: an exchange that ends before the issuer's `Retry-After` has passed lets the next call start a new one sooner than the issuer asked, which adds load to a struggling issuer.
    - Proposed: We should not have an overall deadline for the token exchange. Each API call anyways has a timeout, so a token exchange can't run indefinitely.
+
+   **Resolved.** No overall deadline. Each attempt has a timeout and retries are finite, so an exchange always ends, and a waiting call can stop earlier on its own timeout or cancellation (see rule 4 of the [Concurrency rules](#concurrency-rules)).
 5. Should the SDK decode the access token and take its expiry from `exp`? This RFC takes the expiry from `expires_in` only.
    Only the `oidc` authentication mode uses tokens from a token exchange ([run.go](https://github.com/openfga/openfga/blob/a6d23adba6a686d94d337958816559acb191f4c1/cmd/run/run.go#L558-L569)), and it requires a JWT with `exp` ([oidc.go](https://github.com/openfga/openfga/blob/a6d23adba6a686d94d337958816559acb191f4c1/internal/authn/oidc/oidc.go#L98-L134)). The survey of other libraries is in [Prior Art](#prior-art).
    - For: `exp` is the expiry OpenFGA checks, and it does not move when the token response is slow to arrive.
