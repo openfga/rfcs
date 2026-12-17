@@ -480,7 +480,7 @@ The refresh itself is not a breaking change. It changes or removes no public API
 
 ## The old buffer constants
 
-The SDKs no longer use `TokenExpiryThresholdBufferInSec` and `TokenExpiryJitterInSec` (`TOKEN_EXPIRY_THRESHOLD_BUFFER_IN_SEC` and `TOKEN_EXPIRY_JITTER_IN_SEC` in Python and Java). They were never configurable, so no setting is removed. Code that references them stops compiling or importing. The SDKs are pre-1.0, so this ships as a minor version (see [Unresolved question 1](#unresolved-questions)).
+The SDKs no longer use `TokenExpiryThresholdBufferInSec` and `TokenExpiryJitterInSec` (`TOKEN_EXPIRY_THRESHOLD_BUFFER_IN_SEC` and `TOKEN_EXPIRY_JITTER_IN_SEC` in Python and Java). They were never configurable, so no setting is removed. Code that references them stops compiling or importing. The SDKs are pre-1.0, so the constants are removed in the release that ships this change, as a minor version (see [Unresolved question 1](#unresolved-questions)).
 
 # Drawbacks
 [drawbacks]: #drawbacks
@@ -565,6 +565,8 @@ Authlib and oauth4webapi also contain code for an API to validate the JWT access
 1. Should the old buffer constants be removed in the same release? These are the constants named under [Migration](#migration). No SDK lets an application change them, so removing them changes no behaviour, but code that reads them by name stops compiling or importing.
    - Proposed: remove them in the release that ships this change.
    - Alternative: deprecate them in that release and remove them in a later one.
+
+   **Resolved.** The SDKs remove the old buffer constants in the release that ships this change, with no deprecation cycle. No SDK lets an application change them and nothing uses them once this change lands, so removing them changes no behaviour (see [Migration](#the-old-buffer-constants)).
 2. How should a failed background refresh be reported? No SDK has a counter for failed token requests today, because a failed token request has always failed an API call. Logging differs between the SDKs. Python uses the standard `logging` module. Go and Java print only in a debug mode. JS prints a console warning in one place, and .NET prints nothing.
 
    **Resolved.** A failed token exchange is counted in a new counter, `fga-client.credentials.request.failed`, in all five SDKs. One increment is one exchange that ends without a token, after all of its retries, which is the same per-exchange meaning as `fga-client.credentials.request` (see [Telemetry](#telemetry)). A warning is logged only where the SDK already has a logger: the `logging` module in Python and `console.warn` in JS. Go, Java and .NET get the counter only.
