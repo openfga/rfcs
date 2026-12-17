@@ -20,7 +20,7 @@ To fix this problem, the JS, Go, Python, Java and .NET SDKs would all change in 
 - Concurrent calls share a single token request.
 - When a `401` arrives, the SDK discards the token, gets a new one and resends the request once. A token the SDK received only moments ago, within an age guard of at most 5 minutes, is kept instead, and the `401` goes to the caller.
 
-The client-credentials configuration gets two optional settings (ratio and cutoffInSec), in one group. Existing applications need no code change.
+The client-credentials configuration gets one optional setting, `tokenRefreshRatio`. Existing applications need no code change.
 
 # Definitions
 [definitions]: #definitions
@@ -65,7 +65,7 @@ The client-credentials configuration gets two optional settings (ratio and cutof
 - A token endpoint outage that starts and ends within the runway causes no failed API call.
 - With the defaults, a token is used for at least 80% of its usable lifetime before it is replaced. So when refreshes succeed, the SDK makes at most 1.25 token requests per usable lifetime (`1 / 0.8`), for example about 5 requests in 4 days for a 24-hour token.
 - A `401` is retried once with a new token, unless the token was received within the age guard.
-- All five SDKs behave the same way and offer the same settings.
+- All five SDKs behave the same way and offer the same setting.
 
 # What it is
 [what-it-is]: #what-it-is
@@ -73,38 +73,37 @@ The client-credentials configuration gets two optional settings (ratio and cutof
 Application developers who use client credentials are the ones affected. The API token method and the no-credentials method have no token to refresh, so nothing changes for them.
 
 - Application code does not have to change. The defaults apply when the SDK is upgraded.
-- The two optional settings sit in one group, `tokenRefreshConfig`, on each SDK's client-credentials configuration object, next to the client ID and secret. The SDK validates them when it creates the client.
-- They cannot be set per request or at the top level of the client configuration. [Alternatives](#alternatives) explains why.
+- The optional `tokenRefreshRatio` setting sits on each SDK's client-credentials configuration object, next to the client ID and secret. The SDK validates it when it creates the client.
+- It cannot be set per request or at the top level of the client configuration. [Alternatives](#alternatives) explains why.
 
 ## The settings
 
 | Setting | What it does | Default | Accepted values |
 |---|---|---|---|
-| `tokenRefreshConfig.ratio` | The fraction of a token's usable lifetime after which the SDK starts trying to replace it | `0.8` | `0.5` to `0.9` |
-| `tokenRefreshConfig.cutoffInSec` | After a failed background refresh, the SDK does not retry during the last this-many seconds of a token's life. `0` turns the cutoff off | `60` | A whole number of seconds, `0` or more |
+| `tokenRefreshRatio` | The fraction of a token's usable lifetime after which the SDK starts trying to replace it | `0.8` | `0.5` to `0.9` |
 
 The jitter is not a setting. The SDK adds a random fraction between `0` and `0.1` to the ratio, so that clients started together do not all refresh together. The ratio plus the jitter never passes `0.9`. For a ratio above `0.8` the SDK draws the jitter from a smaller range, `0` to `0.9` minus the ratio, so refresh points do not collect at `0.9`. With a ratio of `0.9` there is no room left, and jitter has no effect.
 
-The cutoff applies only to retries. The first background refresh of a token always starts at its refresh point. After a failed refresh the SDK tries again at half the remaining time, and the cutoff stops these retries from following each other ever faster in the token's last seconds. With the default of 60, the SDK makes no retry in the last 60 seconds of a token's life.
-For example, if a refresh fails with 3 minutes left, the SDK retries with 90 seconds left. If that also fails, the next retry would come with 45 seconds left. That is inside the cutoff, so the SDK makes no further attempt and uses the token until it expires. The SDK checks the cutoff again when a call is about to start a retry. If no API call arrives until the token is inside the cutoff, the retry is not made either. With `0`, retries continue until the token expires.
+The cutoff applies only to retries. The first background refresh of a token always starts at its refresh point. After a failed refresh the SDK tries again at half the remaining time, and the cutoff stops these retries from following each other ever faster in the token's last seconds. The cutoff is not a setting. The SDK works it out once for each token as `max(15 seconds, min(60 seconds, usable lifetime / 20))`, without rounding, so a long token has a cutoff of 60 seconds and a short token a shorter one, never below 15 seconds. The SDK makes no retry in the last cutoff seconds of a token's life.
+For example, for a 1-hour token, whose cutoff is 60 seconds, if a refresh fails with 3 minutes left, the SDK retries with 90 seconds left. If that also fails, the next retry would come with 45 seconds left. That is inside the cutoff, so the SDK makes no further attempt and uses the token until it expires. The SDK checks the cutoff again when a call is about to start a retry. If no API call arrives until the token is inside the cutoff, the retry is not made either.
 
 ## The settings in each SDK
 
-| SDK | Group | Ratio | Cutoff | Where |
-|---|---|---|---|---|
-| JS | `tokenRefreshConfig?: TokenRefreshConfig` | `ratio?: number` | `cutoffInSec?: number` | `credentials.config` |
-| Go | `ClientCredentialsTokenRefreshConfig *TokenRefreshConfig` | `Ratio *float64` | `CutoffInSec *int` | `credentials.Config` |
-| Python | `token_refresh_config: TokenRefreshConfiguration \| None` | `ratio: float \| None` | `cutoff_in_sec: int \| None` | `CredentialConfiguration` |
-| Java | `.tokenRefreshConfig(TokenRefreshConfig)` | `.ratio(Double)` | `.cutoff(Duration)` | `ClientCredentials` |
-| .NET | `TokenRefreshConfig? TokenRefreshConfig` | `double? Ratio` | `int? CutoffInSec` | `CredentialsConfig` |
-| Spring Boot starter | `openfga.credentials.config.token-refresh-config` | `.ratio` | `.cutoff` (a `Duration` of whole seconds, for example `60s`) | `OpenFgaProperties` |
+| SDK | Setting | Where |
+|---|---|---|
+| JS | `tokenRefreshRatio?: number` | `credentials.config` |
+| Go | `ClientCredentialsTokenRefreshRatio *float64` | `credentials.Config` |
+| Python | `token_refresh_ratio: float \| None` | `CredentialConfiguration` |
+| Java | `.tokenRefreshRatio(Double)` | `ClientCredentials` |
+| .NET | `double? TokenRefreshRatio` | `CredentialsConfig` |
+| Spring Boot starter | `openfga.credentials.config.token-refresh-ratio` | `OpenFgaProperties` |
 
-- A setting that is not set uses its default, and leaving out the whole group means the defaults of both settings (ratio and cutoff).
-- A value outside the accepted range makes client creation fail in all five SDKs, with the error that SDK already uses for an invalid configuration value. A ratio that is not a number (NaN), and a cutoff that is not a whole number, are also rejected. The ratio accepts any number in its range, with no limit on decimal places.
+- A `tokenRefreshRatio` that is not set uses the default, `0.8`.
+- A value outside the accepted range makes client creation fail in all five SDKs, with the error that SDK already uses for an invalid configuration value. A ratio that is not a number (NaN) is also rejected. The ratio accepts any number in its range, with no limit on decimal places.
 
 ### Example in JS
 
-The other SDKs take the same two settings, under the names in the table above.
+The other SDKs take the same setting, under the name in the table above.
 
 ```javascript
 const fgaClient = new OpenFgaClient({
@@ -113,10 +112,7 @@ const fgaClient = new OpenFgaClient({
     method: CredentialsMethod.ClientCredentials,
     config: {
       // apiTokenIssuer, apiAudience, clientId and clientSecret as today
-      tokenRefreshConfig: { // optional, and so is each setting in it
-        ratio: 0.5,         // default 0.8
-        cutoffInSec: 30,    // default 60
-      },
+      tokenRefreshRatio: 0.5, // optional, default 0.8
     },
   },
 });
@@ -137,20 +133,20 @@ No API call failed or waited. Today, JS, Python, Java and .NET start replacing a
 
 ## Runway by token lifetime
 
-The table assumes the fixed jitter (0.1), the default cutoff (60 seconds) and a buffer of 30 seconds. Each range is the time left before the SDK's expiry at the refresh point, when the first attempt starts. A failed attempt is retried at half the remaining time, unless that point falls inside the last 60 seconds. So an attempt that fails with 2 minutes or less left is not retried.
+The table assumes the fixed jitter (0.1) and a buffer of 30 seconds. Each range is the time left before the SDK's expiry at the refresh point, when the first attempt starts. A failed attempt is retried at half the remaining time, unless that point falls inside the cutoff, which is the usable lifetime divided by 20, at least 15 and at most 60 seconds.
 
 | Token lifetime | Ratio `0.8` (default) | Ratio `0.5` | Retry after a failed first attempt, at the default ratio |
 | --- | --- | --- | --- |
 | 24 hours | about 2.4 to 4.8 hours | about 9.6 to 12 hours | Yes |
 | 1 hour | 5 min 57 s to 11 min 54 s | 23 min 48 s to 29 min 45 s | Yes |
 | 30 minutes | 2 min 57 s to 5 min 54 s | 11 min 48 s to 14 min 45 s | Yes |
-| 15 minutes | 1 min 27 s to 2 min 54 s | 5 min 48 s to 7 min 15 s | Depends on the jitter |
-| 10 minutes | 57 s to 1 min 54 s | 3 min 48 s to 4 min 45 s | No |
-| 5 minutes | 27 s to 54 s | 1 min 48 s to 2 min 15 s | No |
+| 15 minutes | 1 min 27 s to 2 min 54 s | 5 min 48 s to 7 min 15 s | Yes |
+| 10 minutes | 57 s to 1 min 54 s | 3 min 48 s to 4 min 45 s | Yes |
+| 5 minutes | 27 s to 54 s | 1 min 48 s to 2 min 15 s | Depends on the jitter |
 
-With the defaults, a token of 630 seconds (10.5 minutes) or less gets one attempt, and a token longer than 1,230 seconds (20.5 minutes) has room for a second one. Between the two it depends on the jitter. These figures count from the moment the first attempt fails, so an attempt that takes long to fail leaves less room.
+With the defaults, a token of 180 seconds (3 minutes) or less gets one attempt, and a token of 330 seconds (5.5 minutes) or more has room for a second one. Between the two it depends on the jitter. These figures count from the moment the first attempt fails, so an attempt that takes long to fail leaves less room.
 
-For a 5-minute token the SDK makes about one token request every 3 minutes 36 seconds to 4 minutes 3 seconds. Today JS, Python, Java and .NET make one on every API call. After a failed refresh, half the remaining time is inside the 60-second cutoff, so there is no retry. To give a short-lived token room for a retry, lower the ratio or the cutoff. For a 5-minute token, a ratio of `0.5` together with a cutoff of `30` gives every token a retry. **_This will be noted explicitly in the README.md of each SDK._**
+For a 5-minute token the SDK makes about one token request every 3 minutes 36 seconds to 4 minutes 3 seconds. Today JS, Python, Java and .NET make one on every API call. After a failed refresh, the cutoff of a 5-minute token is 15 seconds, so about 89 out of 100 tokens get a retry, depending on the jitter. To give every 5-minute token a retry, lower the ratio, for example to `0.7`. **_This will be noted explicitly in the README.md of each SDK._**
 
 # How it Works
 [how-it-works]: #how-it-works
@@ -163,8 +159,9 @@ When a token exchange returns a token with lifetime `T`, and its response arrive
 
 - `buffer = min(30 seconds, T / 2)` and `usableLifetime = T - buffer`.
 - `expiresAt = receivedAt + usableLifetime`.
-- `refreshAt = receivedAt + usableLifetime * effectiveRatio`, where `effectiveRatio = tokenRefreshConfig.ratio + random(0, jitterRange)` is sampled once per token and `jitterRange = min(0.1, 0.9 - tokenRefreshConfig.ratio)`.
+- `refreshAt = receivedAt + usableLifetime * effectiveRatio`, where `effectiveRatio = tokenRefreshRatio + random(0, jitterRange)` is sampled once per token and `jitterRange = min(0.1, 0.9 - tokenRefreshRatio)`.
 - `ageGuard = min(5 minutes, usableLifetime / 2)`.
+- `cutoff = max(15 seconds, min(60 seconds, usableLifetime / 20))`, used only to decide whether a retry of a failed background refresh is made.
 - The lifetime comes only from `expires_in` in the token exchange response, and the SDK does not decode the access token or read its `exp` claim, even when the token is a JWT. OAuth treats an access token as opaque to the client ([RFC 6749, section 1.4](https://datatracker.ietf.org/doc/html/rfc6749#section-1.4)), and the JWT access-token profile says the client must not inspect it ([RFC 9068, section 6](https://datatracker.ietf.org/doc/html/rfc9068#section-6)). Reading `exp` was considered and rejected ([Unresolved question 5](#unresolved-questions)), and [Prior Art](#prior-art) has a survey.
 - `receivedAt` is the time the response arrives, read on the SDK's own clock, so expiry does not depend on the issuer's clock. The buffer absorbs the delay before the response arrives, OpenFGA's clock running ahead of the issuer's, and a changed machine clock.
 - `expires_in` is optional in [RFC 6749, section 5.1](https://datatracker.ietf.org/doc/html/rfc6749#section-5.1). A missing or zero `expires_in` is handled as each SDK handles it today, and one shared behaviour is tracked in [openfga/sdk-generator#755](https://github.com/openfga/sdk-generator/issues/755).
@@ -217,7 +214,7 @@ The behaviour described as one language-neutral block.
 
 ```
 // Client credentials only. Kept per client:
-//   token     { accessToken, receivedAt, refreshAt, expiresAt, ageGuard, isRetry }. Empty until the first
+//   token     { accessToken, receivedAt, refreshAt, expiresAt, ageGuard, cutoff, isRetry }. Empty until the first
 //             exchange, then always replaced as one atomic update.
 //   exchange  the handle of the token exchange that is running, if any
 //   lock      one per client. Every write to token or exchange is made under it.
@@ -297,18 +294,19 @@ storeNewToken(response, receivedAt):
     buffer         = min(30 seconds, T / 2)
     usableLifetime = T - buffer
     // Sampled once per token. The jitter range is cut to what fits below 0.9.
-    jitterRange    = min(0.1, 0.9 - tokenRefreshConfig.ratio)
-    effectiveRatio = tokenRefreshConfig.ratio + random(0, jitterRange)
+    jitterRange    = min(0.1, 0.9 - tokenRefreshRatio)
+    effectiveRatio = tokenRefreshRatio + random(0, jitterRange)
     token = { response.access_token,
               receivedAt,
               refreshAt: receivedAt + usableLifetime * effectiveRatio,
               expiresAt: receivedAt + usableLifetime,
               ageGuard:  min(5 minutes, usableLifetime / 2),
+              cutoff:    max(15 seconds, min(60 seconds, usableLifetime / 20)),
               isRetry:   false }
 
 // Whether a retry at the given instant is inside the cutoff.
 retryInsideCutoff(t, retryAt):
-    return t.expiresAt - retryAt <= tokenRefreshConfig.cutoffInSec
+    return t.expiresAt - retryAt <= t.cutoff
 
 // Called with the lock held when no further background retry will be made for t.
 deferRefreshUntilExpiry(t):
@@ -317,6 +315,7 @@ deferRefreshUntilExpiry(t):
               refreshAt: t.expiresAt,
               expiresAt: t.expiresAt,
               t.ageGuard,
+              t.cutoff,
               isRetry: true }
 
 // After a failed exchange. Called with the lock held.
@@ -334,6 +333,7 @@ backOff():
                   refreshAt: next,
                   expiresAt: t.expiresAt,
                   t.ageGuard,
+                  t.cutoff,
                   isRetry: true }
 
 // Every API request.
@@ -406,9 +406,9 @@ A failed background refresh is logged once per exchange where the SDK already ha
 
 ## Where the changes land
 
-1. `sdk-generator` gets the default values, the name of the failed token request counter as shared constants, and the README section for the two new settings (`tokenRefreshConfig.ratio` and `tokenRefreshConfig.cutoffInSec`, described under [The settings](#the-settings)).
+1. `sdk-generator` gets the default values, the name of the failed token request counter as shared constants, and the README section for the new setting (`tokenRefreshRatio`, described under [The settings](#the-settings)).
 2. The token logic is written by hand in each of the five SDK repositories, with one pull request per SDK. Each SDK is tested with the [Test scenarios](#test-scenarios) and a controlled clock. Implementation notes for each SDK live in its issue and pull request.
-3. The Spring Boot starter gets the two matching properties (`token-refresh-config.ratio` and `token-refresh-config.cutoff`, a `Duration`) once the Java SDK release is out.
+3. The Spring Boot starter gets the matching property `token-refresh-ratio` once the Java SDK release is out.
 4. The CLI and the Terraform provider pick up the new behaviour with the default settings when they update `go-sdk`.
 
 ## Test scenarios
@@ -435,8 +435,8 @@ Every SDK covers these with a clock and a source of randomness that the test con
 15. A token that OpenFGA rejects only because its `iat` is ahead of OpenFGA's clock is kept on the `401` while it is within its age guard, and once OpenFGA's clock passes the `iat` a later call uses the same token and succeeds with no extra token request. With an `expires_in` of 3600, a token whose `iat` is 4 minutes ahead is kept and succeeds once OpenFGA's clock passes it, and a token whose `iat` is 6 minutes ahead is discarded and replaced at an age of 5 minutes. A rejection at or above the age guard discards it, as in test 13.
 16. Parallel rejections of one token cause one exchange and do not discard a newer token. A call whose token is rejected after its age guard does not rejoin the completed exchange that fetched that token, because that exchange cleared its record in the same step that stored the token. The call may use a newer valid token that another call has stored since, without a new exchange.
 17. A `403` keeps the token, whatever its body says. No token request is made and nothing is resent.
-18. A ratio below `0.5` or above `0.9`, a cutoff below `0`, a ratio that is not a number and, where the type allows it, a cutoff that is not a whole number are all rejected. The values at the ends of each range are accepted: a ratio of `0.5` and `0.9`, and a cutoff of `0`. An invalid value fails when the client is created, with the error that SDK uses for an invalid configuration value.
-19. A setting that is left out uses its default, and leaving out the whole group uses the defaults of both settings.
+18. A ratio below `0.5` or above `0.9` and a ratio that is not a number are rejected. A ratio of `0.5` and of `0.9` are accepted. An invalid value fails when the client is created, with the error that SDK uses for an invalid configuration value.
+19. A `tokenRefreshRatio` that is left out uses its default of `0.8`.
 20. A ratio above `0.8` is accepted, and the refresh point never passes `0.9` of the usable lifetime, because the jitter range is cut to `0.9` minus the ratio. A ratio of `0.9` gets no jitter.
 21. A failed background refresh raises nothing in the application, and the process can exit without closing the client.
 22. A token exchange that ends without a token, in the foreground or in the background, adds one to `fga-client.credentials.request.failed`, however many attempts it made, and nothing to `fga-client.credentials.request`. An exchange whose first attempt fails and whose retry succeeds adds one to `fga-client.credentials.request` only.
@@ -451,13 +451,15 @@ Every SDK covers these with a clock and a source of randomness that the test con
 31. A request through the API executor (the SDK's raw request method) without streaming follows Cases 1 to 3. A `401` is resent once, and the resend does not count against `maxRetry`.
 32. A request through the API executor with streaming follows the same `401` recovery as other streamed calls (see test 30).
 33. The test clock is set back to before a token's `receivedAt`. A `401` discards it, a new token is fetched and the request is resent once, as in test 13.
+34. The cutoff comes from the token's usable lifetime, as `max(15, min(60, usable lifetime / 20))` seconds, with no rounding. A usable lifetime of 100, 270, 777 and 1200 or more gives a cutoff of 15, 15, 38.85 and 60 seconds.
+35. A token with `expires_in` of 330 gets a retry after a failed first attempt for every draw of the jitter, and one with `expires_in` of 180 never does. A retry that is due with exactly the cutoff left before expiry is not made, and one that is due with a little more than the cutoff left is.
 
 </details>
 
 # Migration
 [migration]: #migration
 
-The refresh itself is not a breaking change. It changes or removes no public API. The two settings are optional, and so are the two matching properties in the Spring Boot starter.
+The refresh itself is not a breaking change. It changes or removes no public API. The `tokenRefreshRatio` setting is optional, and so is the matching property in the Spring Boot starter.
 
 ## What changes without any code change
 
@@ -475,7 +477,7 @@ The SDKs no longer use `TokenExpiryThresholdBufferInSec` and `TokenExpiryJitterI
 [drawbacks]: #drawbacks
 
 - Long-lived tokens are requested more often. For a 24-hour token, an instance that runs all month makes about 35 token requests at the default ratio and about 55 at `0.5`, against about 30 today. This matters where the issuer meters or rate limits token requests, and short-lived tokens go the other way.
-- Failed refreshes of short-lived tokens get few retries. A token of 630 seconds (10.5 minutes) or less gets one background attempt by default, and if it fails the token is used until it expires and the next call waits. For a long token the second attempt comes at half the remaining time (1.2 to 2.4 hours later for a 24-hour token at the default ratio) while the current token stays valid.
+- Failed refreshes of short-lived tokens get few retries. A token of 180 seconds (3 minutes) or less gets one background attempt, and if it fails the token is used until it expires and the next call waits. A token between 180 and 330 seconds gets a retry only for some draws of the jitter, and one of 330 seconds or more always gets one. For a long token the second attempt comes at half the remaining time (1.2 to 2.4 hours later for a 24-hour token at the default ratio) while the current token stays valid.
 - A failed background refresh normally fails no API call, so a wrong secret or an unreachable issuer can go unnoticed until the token expires, unless the application watches `fga-client.credentials.request.failed` or the log where the SDK has one. A Case 2 call never receives the error.
 - A token used until it expires can still be rejected in its last moments. If the response delay, OpenFGA's clock running ahead of the issuer's and any setting back of the machine's clock together exceed the buffer, a call sent just before the SDK's expiry can get `401`, because OpenFGA allows no leeway on expiry. The SDK then handles it as a rejected token (see [Handling a 401](#handling-a-401)). This happens only when the token was not replaced before it expired, because a refresh failed or because no call arrived after the refresh point. Today the SDKs treat a token as expired 10 seconds early in Go and at least 5 minutes early in the others.
 - A recently received token that OpenFGA rejects is kept for up to the age guard (5 minutes at most, less for short tokens), so calls can fail during that window. This also applies right after a Case 2 refresh, when the previous token may still have hours left. Today's SDKs have the same exposure at every refresh. A persistent rejection, for example a wrong audience, costs about one extra token request and one resend per age guard, at most 288 a day for a client that calls every second. After a key change at OpenFGA, a token received just before it keeps being rejected until it reaches the age guard, where today it is rejected until it expires. A `401` that has nothing to do with the token, for example a permission denial that OpenFGA answers with `401` ([openfga/openfga#3435](https://github.com/openfga/openfga/issues/3435)) or one from a gateway in front of OpenFGA, is treated the same way, so it too costs at most one token request and one resend per age guard.
@@ -494,7 +496,7 @@ The SDKs no longer use `TokenExpiryThresholdBufferInSec` and `TokenExpiryJitterI
 - Using a token until the full `expires_in` has passed, with no buffer, would let a slow token response push the SDK's expiry past the issuer's, because `expires_in` describes the token's remaining life when the issuer sent it. If such a token was not replaced in time, a call sent in that gap could get a `401`. The buffer keeps the SDK's expiry earlier than the issuer's.
 - A monotonic clock, which only counts elapsed time, would ignore corrections to the machine's clock but can stop while the machine sleeps, so an expired token could look valid afterwards. [`golang.org/x/oauth2`](https://github.com/golang/oauth2/commit/00dc70155e4c968f5afa403a799926838a4aa28f) compares on the wall clock for that reason. Only some SDKs could use it, so they would differ, and with UTC only Python and .NET change.
 - Retrying only a `401` that says the token was rejected, by reading an OpenFGA error code in the body or a `WWW-Authenticate` header with `invalid_token`, would not spend a token request on a `401` that is not about the token. It needs each SDK to parse the body, the codes differ between OpenFGA versions (`invalid_claims` from v1.8.1, `auth_failed_invalid_*` before), `invalid_claims` also covers a wrong audience or issuer that a new token will not fix, a gateway `401` may carry neither signal, and the streamed path wraps its body in a different shape with a code (`16`) shared by several errors ([openfga/openfga#3435](https://github.com/openfga/openfga/issues/3435)). Treating every `401` as a rejected token is done by some libraries, for example [google-auth for Python](https://github.com/googleapis/google-auth-library-python/blob/v2.48.0/google/auth/transport/__init__.py#L41-L46), and the age guard limits its cost.
-- Putting the settings on the client, or accepting them per request, was also considered. They apply only to client credentials, so they sit on that configuration object, and a token is shared by every request made with the same credentials, so a per-request value would have no clear meaning.
+- Putting the setting on the client, or accepting it per request, was also considered. It applies only to client credentials, so it sits on that configuration object, and a token is shared by every request made with the same credentials, so a per-request value would have no clear meaning.
 - Doing nothing means a token endpoint outage keeps failing API calls while a valid token sits unused, and JS, Python, Java and .NET keep requesting a new token on every call when tokens live 5 minutes or less.
 - Doubling the age guard after each rejected exchange was suggested in review. The guard starts at 30 seconds, doubles after each rejection up to a cap of 10 minutes, and resets after the first accepted request. That limits a rejection that never clears, for example a wrong audience, to about 148 token requests a day for a client that calls every second. The first rejection after a real key change at OpenFGA still recovers within 30 seconds. The cost is state that spans tokens. A fixed age guard of 5 minutes needs no such state and limits the same case to 288 token requests a day, but a token received just before a real key change can then be rejected for up to 5 minutes instead of 30 seconds.
 - Asking OpenFGA to accept a small clock skew would remove most early rejections, but leeway on `exp` lets an expired token through, and the SDKs still talk to OpenFGA versions and gateways that have no leeway, so the age guard stays. Changing OpenFGA is a separate decision outside this RFC.
