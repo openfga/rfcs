@@ -17,7 +17,7 @@ A new opt-in BatchCheck option, `merge_equivalent_checks`, for the OpenFGA SDKs.
 - **Aliases:** relations defined as just another relation, like `define can_share: can_view`.
 - **Exact repeats:** the same check passed more than once.
 
-The part that reads the model (Resolve) lives in `openfga/language` (Go first), with shared test cases that every SDK must pass. The SDK caches the model, so it's read once per model ID, and reports how many checks it actually sent. The Python SDK ships it first. Later phases are listed in [Phases](#phases).
+The part that reads the model (Resolve) lives in `openfga/language` (Go first), with shared test cases that every SDK must pass. The SDK caches the model, so it's read once per model while it stays cached, and reports how many checks it actually sent. The Python SDK ships it first. Later phases are listed in [Phases](#phases).
 
 # Definitions
 [definitions]: #definitions
@@ -131,7 +131,7 @@ When the option is on, the SDK:
 
 1. Fixes the store ID and model ID for the whole call. Reading the model and sending the checks must use the same model, or merges could be wrong.
 2. Validates every correlation ID you passed in (see [Errors](#errors)), so merging can't hide an invalid one.
-3. Gets the model from the [model cache](#model-cache). Only the first call for a model reads it from the server, and calls running in parallel share that one read. If the SDK can't get an access token, the model or store doesn't exist, or the credentials can't read the model, the call fails before anything is sent. If the model can't be read for another reason, the SDK skips steps 4 and 6 and sends the checks unmerged, as it does today, without retrying the read (see [Errors](#errors)).
+3. Gets the model from the [model cache](#model-cache). Only a call that doesn't find the model in the cache reads it from the server, and calls running in parallel with the same `Authorization` header share that one read. If the SDK can't get an access token, the model or store doesn't exist, or the credentials can't read the model, the call fails before anything is sent, with the exceptions in [Errors](#errors). If the model can't be read for another reason, the SDK skips steps 4 and 6 and sends the checks unmerged, as it does today, without retrying the read (see [Errors](#errors)).
 4. **Resolve:** groups the checks and builds the list to send. If grouping fails, the SDK sends the checks unmerged (see [Errors](#errors)).
 5. Sends that list in batches, as it does today. Grouping covers all checks in the call before they're split into batches, so checks that would land in different batches can still merge.
 6. **Expand:** copies each answer back to every check in its group.
@@ -147,6 +147,7 @@ In Example 1, resolve makes one group (`user:anne`, `viewer`, `document:roadmap`
 4. **"Match" means the server would get exactly the same values.** When unsure, don't merge. Sending a check unmerged is always safe.
    - Context must match exactly. A missing or extra field means no match, and strings must match byte for byte (one extra space is a different value). No context doesn't match an empty context (`{}`), in a check or in a contextual tuple's condition.
    - Numbers that are the same double, like `1` and `1.0`, may match, but don't have to: an SDK can compare values by the JSON it sends, so numbers written differently don't match. `0` and `-0.0` must not match if they're sent differently (a condition can tell them apart).
+   - An SDK that compares values by the JSON it sends must send what it compared: the same bytes, or the same values encoded again with no side effects. For example, the Go package requires any `MarshalJSON` and `MarshalText` methods in a context to return the same output each time and change nothing.
    - Types matter: `true` and `1` don't match.
    - Key order in objects doesn't matter.
    - Order and repeats in lists do matter.
@@ -179,9 +180,9 @@ These apply only when the option is on. With it off, nothing changes.
 | A correlation ID you passed in is invalid | Validation error, before anything is sent. The rule is `^[\w\d-]{1,36}$` (ASCII only), and it's part of the API contract in `openfga/api`. Without this check, merging could hide an invalid ID that the server would have rejected. |
 | Duplicate correlation IDs | Validation error, as today. |
 | The model or store doesn't exist (`authorization_model_not_found` or `store_id_not_found`) | The call fails with that error before any check is sent. BatchCheck would fail the same way. The next call reads again. |
-| The SDK can't get an access token (any failure of the token request, including a 429, a 5xx or a network error) | The call fails with that error before any check is sent, as it would with the option off. The checks need the same token, so falling back couldn't send them. The token request keeps the client's retry settings, since the checks would make it anyway. The SDK tells a failed token request apart from a failed model read, so a token failure is never treated as a model read failure. The next call tries again. |
-| The credentials can't read the model (a 401 or 403 from the read) | The call fails with that error before any check is sent. Falling back would hide wrong credentials: the developer would think the option works when it never merges. The call works again as soon as the credentials are fixed. |
-| Reading the model fails for another reason (for example 429, a 5xx, a timeout or a network error) | The SDK sends the checks unmerged, as it does today, so a short outage of the model read doesn't break the call. It logs a warning and records the fallback in [telemetry](#telemetry). The SDK doesn't retry this read, even if the call sets retry options, so a failure costs one request (see [Response time](#response-time)). For the response's `Retry-After`, if it's positive (at most 60 seconds), or else 1 second, calls with the same `Authorization` header send unmerged without reading the model again. |
+| The SDK can't get an access token (any failure of the token request, including a 429, a 5xx or a network error) | The call fails with that error before any check is sent, as it would with the option off. The checks need the same token, so falling back couldn't send them. The token request keeps the client's retry settings, since the checks would make it anyway. The SDK tells a failed token request apart from a failed model read, so a token failure is never treated as a model read failure. An SDK whose model read can't retry the token request with the client's settings (Go, where the token request is part of the read's single attempt) sends the checks unmerged instead, with no warning or metric: their requests then get the token with the client's retries, and the call fails with the token error if they can't. The next call tries again. |
+| The credentials can't read the model (a 401 or 403 from the read) | The call fails with that error before any check is sent. Falling back would hide wrong credentials: the developer would think the option works when it never merges. The call works again as soon as the credentials are fixed. A call that was waiting for a read another call started sends its checks unmerged instead (see [Model cache](#model-cache)). |
+| Reading the model fails for another reason (for example 429, a 5xx, a timeout or a network error) | The SDK sends the checks unmerged, as it does today, so a short outage of the model read doesn't break the call. It logs a warning and records the fallback in [telemetry](#telemetry). The SDK doesn't retry this read, even if the call sets retry options, so a failure costs one request (see [Response time](#response-time)). For the response's `Retry-After`, if it's positive (at most 60 seconds), or else 1 second, calls on that client for the same store and model, with the same `Authorization` header, that don't find the model in the cache send unmerged without reading it again. |
 | Grouping the checks fails unexpectedly | The SDK sends the checks unmerged, as it does today, so a bug in grouping can't break the call. It logs a warning with the error and records the fallback in [telemetry](#telemetry), without a status code. |
 | A check's object type, relation, user type or userset relation isn't in the model | Sent as is. The server returns its usual error. |
 | A BatchCheck request fails | The call fails, as today. |
@@ -193,9 +194,9 @@ Reading the model on every call would add a ReadAuthorizationModel call to each 
 
 - In memory, per client instance, keyed by store ID and model ID.
 - A model never changes once it's written, so a cached model never goes stale.
-- Only successful reads are cached. Calls for the same model that send the same `Authorization` header share one in-flight read, so 50 parallel BatchCheck calls make one ReadAuthorizationModel request. Every waiting call gets that read's result, including a failure.
+- Only successful reads are cached. Calls for the same model that send the same `Authorization` header share one in-flight read, so 50 parallel BatchCheck calls make one ReadAuthorizationModel request. Every waiting call gets that read's result. If the read fails in a way that fails the call (see [Errors](#errors)), only the call that started it fails. The others send their checks unmerged, since the read used the first call's headers, and headers other than `Authorization` can carry credentials too.
 - Waiting for the model counts toward the call's own timeout where the SDK has one (for example, a Go context deadline). A call that times out or is cancelled stops waiting, but doesn't cancel the read: the read has its own timeout, and caches the model for later calls.
-- Each client reads each model once. If many clients start at once (for example, after a deploy), some reads can get a 429. Those clients send unmerged and read again after the 429's `Retry-After` (see [Errors](#errors)), so a rate limited client doesn't add a request to every call. In a test with a limit of 30 reads a minute, where clients read again on every call, 60 clients were all merging after about a minute and 120 after about 3 minutes. No call failed.
+- Each client reads each model once while it stays cached, or once per `Authorization` header when calls with different headers start at the same time. If many clients start at once (for example, after a deploy), some reads can get a 429. Those clients send unmerged and read again after the 429's `Retry-After` (see [Errors](#errors)), so a rate limited client doesn't add a request to every call. In a test with a limit of 30 reads a minute, where clients read again on every call, 60 clients were all merging after about a minute and 120 after about 3 minutes. No call failed.
 - It holds a small, bounded number of models and drops the least recently used.
 - To benefit, create the client once and reuse it, as the SDKs already recommend.
 
@@ -205,7 +206,7 @@ With the option off, a call takes as long as its checks take to come back. With 
 
 | Step | Cost | Measured |
 |---|---|---|
-| Reads the model | One request, only on a client's first call for that model. Calls running at the same time share it. | 33 ms, once per client and model |
+| Reads the model | One request, when the model isn't cached. Calls running at the same time with the same `Authorization` header share it. | 33 ms, usually once per client and model |
 | Resolves | In memory | 0.07 ms for 50 checks, about 1.3 ms for 1,000 |
 | Sends the checks | The same as today, for the same or fewer checks | Never slower. Faster when merging removes whole requests: 1,000 checks took 57 ms instead of 125 ms |
 | Expands | In memory | At most 0.3 ms |
@@ -264,9 +265,9 @@ Metrics, recorded for each BatchCheck call with the option on. Names follow the 
 | Metric | Type | What it records |
 |---|---|---|
 | `fga-client.batch_check.checks_requested` | counter | Checks you passed in. |
-| `fga-client.batch_check.checks_sent` | counter | Checks in BatchCheck requests whose last attempt got an HTTP response (results or an error). The gap between the two is what the option saved. |
+| `fga-client.batch_check.checks_sent` | counter | Checks in BatchCheck requests whose last attempt got an HTTP response (results or an error). When every request gets a response, the gap between the two is what the option saved. |
 | `fga-client.model_cache.lookup` | counter | Model cache lookups, with a `hit` or `miss` attribute. |
-| `fga-client.batch_check.merge_fallback` | counter | Calls sent unmerged, either because the model read failed (for example a 429 or a 5xx), with the status code as an attribute, or because the checks couldn't be grouped, with no status code. Calls that skip the read because a recent read failed count too, with that read's status code. |
+| `fga-client.batch_check.merge_fallback` | counter | Calls sent unmerged, either because the model read failed (for example a 429 or a 5xx), with the status code as an attribute, or because the checks couldn't be grouped, with no status code. Calls that skip the read because a recent read failed count too, with that read's status code, and so do calls that shared a read that failed another call. A model read that can't get an access token isn't counted. |
 
 - Attributes are store ID and model ID, like the existing metrics. No users, objects or context.
 - The existing `fga-client.request.batch_check_size` attribute stays. It only reports how many checks each request sent, not how many you passed in.
@@ -308,7 +309,7 @@ None. The option is off by default, so it works as a feature flag: nothing chang
 # Drawbacks
 [drawbacks]: #drawbacks
 
-- **One model read per model ID:** the first BatchCheck for each model in a client reads it. Short-lived clients don't benefit from the cache. For small batches with few aliases, the option may save little or nothing. The read endpoint often has a much lower rate limit than Check, so many clients starting at once can send unmerged for a minute or more, and each of those calls reads the model again first (see [Model cache](#model-cache)).
+- **One model read per model ID:** the first BatchCheck for each model in a client reads it. Short-lived clients don't benefit from the cache. For small batches with few aliases, the option may save little or nothing. The read endpoint often has a much lower rate limit than Check, so many clients starting at once can send unmerged for a minute or more. Meanwhile a client reads the model again only after the 429's `Retry-After`, so most of its calls skip the read (see [Model cache](#model-cache)).
 - **Needs read access to the model:** credentials that can only run checks get an error with the option on. Some integrations might use such credentials; they can leave the option off.
 - **Harder to debug:** the SDK changes what it sends. Every check goes out with its final relation, so a server error names `viewer`, not the `can_share` you asked for.
 - **Risk of drift:** a ported Resolve could read the model differently from `language` or the server. This is reduced by keeping the rules in `language`, running the shared tests, and later opening a PR in each SDK automatically when `language` changes.
@@ -344,4 +345,4 @@ None. The option is off by default, so it works as a feature flag: nothing chang
 
 **Open:**
 
-5. **Fall back on a 401 or 403 from the model read?** Credentials that can run BatchCheck but can't read the model fail while the model isn't cached, and succeed once another caller has cached it. With the option off they always succeed. With wrong credentials, the BatchCheck itself fails with a 401 anyway, so failing early adds little there. Falling back, with the warning and the `merge_fallback` metric, would avoid this, but credentials that can't read models would then never merge, and only the warning and metric would say so. Until this is decided, SDKs fail the call, as in [Errors](#errors).
+5. **Fall back on a 401 or 403 from the model read?** Credentials that can run BatchCheck but can't read the model fail while the model isn't cached, and succeed once another caller has cached it. With the option off they always succeed. With wrong credentials, the BatchCheck itself fails with a 401 anyway, so failing early adds little there. Falling back, with the warning and the `merge_fallback` metric, would avoid this, but credentials that can't read models would then merge only when a caller that can read the model has cached it, and send unmerged otherwise, with only the warning and metric to say so. Until this is decided, SDKs fail the call, as in [Errors](#errors).
