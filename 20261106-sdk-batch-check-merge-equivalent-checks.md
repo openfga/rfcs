@@ -146,7 +146,7 @@ In Example 1, resolve makes one group (`user:anne`, `viewer`, `document:roadmap`
 3. **Groups:** checks merge only if the final relation, user, object, context and contextual tuples all match. This also merges exact repeats. The sent check uses the context and contextual tuples of the group's first check.
 4. **"Match" means the server would get exactly the same values.** When unsure, don't merge. Sending a check unmerged is always safe.
    - Context must match exactly. A missing or extra field means no match, and strings must match byte for byte (one extra space is a different value). No context doesn't match an empty context (`{}`), in a check or in a contextual tuple's condition.
-   - Numbers match only if they're the same double, including the sign: `1` and `1.0` match, `0` and `-0.0` don't (a condition can tell them apart).
+   - Numbers that are the same double, like `1` and `1.0`, may match, but don't have to: an SDK can compare values by the JSON it sends, so numbers written differently don't match. `0` and `-0.0` must not match if they're sent differently (a condition can tell them apart).
    - Types matter: `true` and `1` don't match.
    - Key order in objects doesn't matter.
    - Order and repeats in lists do matter.
@@ -181,7 +181,7 @@ These apply only when the option is on. With it off, nothing changes.
 | The model or store doesn't exist (`authorization_model_not_found` or `store_id_not_found`) | The call fails with that error before any check is sent. BatchCheck would fail the same way. The next call reads again. |
 | The SDK can't get an access token (any failure of the token request, including a 429, a 5xx or a network error) | The call fails with that error before any check is sent, as it would with the option off. The checks need the same token, so falling back couldn't send them. The token request keeps the client's retry settings, since the checks would make it anyway. The SDK tells a failed token request apart from a failed model read, so a token failure is never treated as a model read failure. The next call tries again. |
 | The credentials can't read the model (a 401 or 403 from the read) | The call fails with that error before any check is sent. Falling back would hide wrong credentials: the developer would think the option works when it never merges. The call works again as soon as the credentials are fixed. |
-| Reading the model fails for another reason (for example 429, a 5xx, a timeout or a network error) | The SDK sends the checks unmerged, as it does today, so a short outage of the model read doesn't break the call. It logs a warning and records the fallback in [telemetry](#telemetry). The SDK doesn't retry this read, even if the call sets retry options, so a failure costs one request (see [Response time](#response-time)). The next call reads again. |
+| Reading the model fails for another reason (for example 429, a 5xx, a timeout or a network error) | The SDK sends the checks unmerged, as it does today, so a short outage of the model read doesn't break the call. It logs a warning and records the fallback in [telemetry](#telemetry). The SDK doesn't retry this read, even if the call sets retry options, so a failure costs one request (see [Response time](#response-time)). For the response's `Retry-After`, if it's positive (at most 60 seconds), or else 1 second, calls with the same `Authorization` header send unmerged without reading the model again. |
 | Grouping the checks fails unexpectedly | The SDK sends the checks unmerged, as it does today, so a bug in grouping can't break the call. It logs a warning with the error and records the fallback in [telemetry](#telemetry), without a status code. |
 | A check's object type, relation, user type or userset relation isn't in the model | Sent as is. The server returns its usual error. |
 | A BatchCheck request fails | The call fails, as today. |
@@ -193,9 +193,9 @@ Reading the model on every call would add a ReadAuthorizationModel call to each 
 
 - In memory, per client instance, keyed by store ID and model ID.
 - A model never changes once it's written, so a cached model never goes stale.
-- Only successful reads are cached. Calls for the same model share one in-flight read, so 50 parallel BatchCheck calls make one ReadAuthorizationModel request. Every waiting call gets that read's result, including a failure.
-- Waiting for the model counts toward the call's own timeout where the SDK has one (for example, a Go context deadline). A call that times out or is cancelled stops waiting; the read continues for the other calls.
-- Each client reads each model once. If many clients start at once (for example, after a deploy), some reads can get a 429. Those clients send unmerged and read again on their next call, so while the read is rate limited, each of their calls makes one extra request. In a test with a limit of 30 reads a minute, 60 clients were all merging after about a minute and 120 after about 3 minutes. No call failed.
+- Only successful reads are cached. Calls for the same model that send the same `Authorization` header share one in-flight read, so 50 parallel BatchCheck calls make one ReadAuthorizationModel request. Every waiting call gets that read's result, including a failure.
+- Waiting for the model counts toward the call's own timeout where the SDK has one (for example, a Go context deadline). A call that times out or is cancelled stops waiting, but doesn't cancel the read: the read has its own timeout, and caches the model for later calls.
+- Each client reads each model once. If many clients start at once (for example, after a deploy), some reads can get a 429. Those clients send unmerged and read again after the 429's `Retry-After` (see [Errors](#errors)), so a rate limited client doesn't add a request to every call. In a test with a limit of 30 reads a minute, where clients read again on every call, 60 clients were all merging after about a minute and 120 after about 3 minutes. No call failed.
 - It holds a small, bounded number of models and drops the least recently used.
 - To benefit, create the client once and reuse it, as the SDKs already recommend.
 
@@ -232,7 +232,7 @@ SDKs that can call `language` use Resolve directly. The rest port it. Either way
 
 - A new file in `openfga/language`, `tests/data/equivalent-checks-cases.yaml`, in the same style as the existing test-case files. A generated copy, `equivalent-checks-cases.json`, has every model as JSON for SDKs without a DSL parser, and a Go test keeps the two in sync.
 - Each case has a model, the input checks, and the expected checks to send. Each expected check has its ID, the original checks it stands for, and the context and contextual tuples of the first of those checks, exactly as written.
-- Cases must cover the tricky matches above: `1` vs `1.0`, integers that are the same double, `0` vs `-0.0`, `true` vs `1`, missing and extra fields, no context vs `{}`, no contextual tuples vs `[]`, key order, list order, contextual tuple order, repeated contextual tuples (with no condition, the same condition or different ones) and nested values (in context and in contextual tuple conditions). Also the same-object userset case, checks not in the model, and generated IDs that would match a caller's ID.
+- Cases must cover the tricky matches above: `0` vs `-0.0`, `true` vs `1`, missing and extra fields, no context vs `{}`, no contextual tuples vs `[]`, key order, list order, contextual tuple order, repeated contextual tuples (with no condition, the same condition or different ones) and nested values (in context and in contextual tuple conditions). Also the same-object userset case, checks not in the model, and generated IDs that would match a caller's ID.
 - **How SDKs use it:** today, the Go, JS and Java code in `language` reads `tests/data/*.yaml` straight from the repo, and no SDK uses these files yet. For SDKs this is new: a small script copies the cases from a pinned `language` commit into the SDK repo, and CI runs them. Bumping the pin is a manual PR for now. Automating it is a [later phase](#phases).
 
 A case looks like this (all cases are in [openfga/language#718](https://github.com/openfga/language/pull/718)):
@@ -264,9 +264,9 @@ Metrics, recorded for each BatchCheck call with the option on. Names follow the 
 | Metric | Type | What it records |
 |---|---|---|
 | `fga-client.batch_check.checks_requested` | counter | Checks you passed in. |
-| `fga-client.batch_check.checks_sent` | counter | Checks actually sent. The gap between the two is what the option saved. |
+| `fga-client.batch_check.checks_sent` | counter | Checks in BatchCheck requests whose last attempt got an HTTP response (results or an error). The gap between the two is what the option saved. |
 | `fga-client.model_cache.lookup` | counter | Model cache lookups, with a `hit` or `miss` attribute. |
-| `fga-client.batch_check.merge_fallback` | counter | Calls sent unmerged, either because the model read failed (for example a 429 or a 5xx), with the status code as an attribute, or because the checks couldn't be grouped, with no status code. |
+| `fga-client.batch_check.merge_fallback` | counter | Calls sent unmerged, either because the model read failed (for example a 429 or a 5xx), with the status code as an attribute, or because the checks couldn't be grouped, with no status code. Calls that skip the read because a recent read failed count too, with that read's status code. |
 
 - Attributes are store ID and model ID, like the existing metrics. No users, objects or context.
 - The existing `fga-client.request.batch_check_size` attribute stays. It only reports how many checks each request sent, not how many you passed in.
@@ -321,7 +321,6 @@ None. The option is off by default, so it works as a feature flag: nothing chang
 - **A separate wrapper method** (like `batch_check_merged`) instead of an option: every entry point (BatchCheck, ClientBatchCheck, ListRelations) would need its own parallel method, and apps would have to change their call sites. An option keeps one method per entry point and extends to the others in later phases.
 - **Fall back whenever the model can't be read**, including a 401 or 403: the call would keep working, but wrong credentials would go unnoticed and the option would silently never merge. A warning and a metric are easy to miss. So the SDK fails when the credentials can't read the model, and falls back only when the read fails for another reason, like a 429 or a 5xx.
 - **Fail whenever the model can't be read**, maybe with a setting to fall back: a short outage of the model read would then break calls that work today. Falling back for those failures keeps the call working, still tells the developer, and avoids another setting.
-- **Remember a 429 from the model read for a short time**, so a rate limited client doesn't read again on every call: this means fewer reads and 429s while many clients catch up, but it adds state and a special case for 429s to every SDK. It can be added later if users need it.
 - **Return errors from the SDK for checks not in the model:** this saves a check, but the SDK would own those errors and have to keep them in line with the server. It's listed as a later phase.
 - **Send the resolved relations with each check, so the server can verify the grouping:** this would catch an SDK bug on the server, but it needs changes to the API, the server and every SDK. Thorough shared tests cover the same risk with much less complexity.
 - **A standalone code snippet for developers:** no one maintains it, and every app re-implements subtle rules.
@@ -340,5 +339,9 @@ None. The option is off by default, so it works as a feature flag: nothing chang
 
 1. **Function names and package** in `language`: decided in the Go implementation, [openfga/language#721](https://github.com/openfga/language/issues/721), with the `language` maintainers. They're internal. Users only see the option, telemetry names and behavior, which this RFC fixes.
 2. **Release:** a normal release through the usual process. No pre-release, and the option isn't labeled beta. It's off by default, so it works as the feature flag: nothing changes for anyone who doesn't turn it on.
-3. **A 401 or 403 when reading the model:** the call fails instead of falling back, so wrong credentials don't go unnoticed (see [Errors](#errors)). Other read failures, like a 429 or a 5xx, still fall back.
-4. **Retrying the model read:** the SDK doesn't retry it. Other requests keep their retry settings, including the token request, which the checks need anyway. Retries made a failed first call take over a second, and on services where rejected requests count toward the rate limit, they make a 429 worse. The next call reads again.
+3. **A 401 or 403 when reading the model:** the call fails instead of falling back, so wrong credentials don't go unnoticed (see [Errors](#errors)). Other read failures, like a 429 or a 5xx, still fall back. This is open again: see item 5.
+4. **Retrying the model read:** the SDK doesn't retry it. Other requests keep their retry settings, including the token request, which the checks need anyway. Retries made a failed first call take over a second, and on services where rejected requests count toward the rate limit, they make a 429 worse. Calls read again once the wait in [Errors](#errors) has passed.
+
+**Open:**
+
+5. **Fall back on a 401 or 403 from the model read?** Credentials that can run BatchCheck but can't read the model fail while the model isn't cached, and succeed once another caller has cached it. With the option off they always succeed. With wrong credentials, the BatchCheck itself fails with a 401 anyway, so failing early adds little there. Falling back, with the warning and the `merge_fallback` metric, would avoid this, but credentials that can't read models would then never merge, and only the warning and metric would say so. Until this is decided, SDKs fail the call, as in [Errors](#errors).
