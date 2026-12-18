@@ -85,7 +85,7 @@ Application developers who use client credentials are the ones affected. The API
 |---|---|---|---|
 | `tokenRefreshRatio` | The fraction of a token's usable lifetime after which the SDK starts trying to replace it | `0.8` | `0.5` to `0.9` |
 
-The jitter is not a setting. The SDK adds a random fraction between `0` and `0.1` to the ratio, so that clients started together do not all refresh together. The ratio plus the jitter never passes `0.9`. For a ratio above `0.8` the SDK draws the jitter from a smaller range, `0` to `0.9` minus the ratio, so refresh points do not collect at `0.9`. With a ratio of `0.9` there is no room left, and jitter has no effect.
+The jitter is not a setting. The SDK adds a random fraction to the ratio, drawn from `0` up to but not including `0.1`, so that clients started together do not all refresh together. The ratio plus the jitter stays below `0.9`, except that a ratio of `0.9` stays at `0.9`. For a ratio above `0.8` the SDK draws the jitter from a smaller range, from `0` up to but not including `0.9` minus the ratio, so refresh points do not collect at `0.9`. With a ratio of `0.9` there is no room left, and jitter has no effect.
 
 The cutoff applies only to refresh retries. The first background refresh of a token always starts at its refresh point. After a failed refresh the SDK makes a refresh retry at half the remaining time, and the cutoff stops these refresh retries from following each other ever faster in the token's last seconds. The cutoff is not a setting. The SDK works it out once for each token as `max(15 seconds, min(60 seconds, usable lifetime / 20))`, without rounding, so a long token has a cutoff of 60 seconds and a short token a shorter one, never below 15 seconds. The SDK makes no refresh retry in the last cutoff seconds of a token's life.
 For example, for a 1-hour token, whose cutoff is 60 seconds, if a refresh fails with 3 minutes left, the SDK makes a refresh retry with 90 seconds left. If that also fails, the next refresh retry would come with 45 seconds left. That is inside the cutoff, so the SDK makes no further attempt and uses the token until it expires. The SDK checks the cutoff again when a call is about to start a refresh retry. If no API call arrives until the token is inside the cutoff, the refresh retry is not made either.
@@ -136,7 +136,7 @@ No API call failed or waited. Today, JS, Python, Java and .NET start replacing a
 
 ## Runway by token lifetime
 
-The table assumes the fixed jitter (0.1) and a buffer of 30 seconds. Each range is the time left before the SDK's expiry at the refresh point, when the first attempt starts. A failed first attempt gets a refresh retry at half the remaining time, unless that point falls inside the cutoff, which is the usable lifetime divided by 20, at least 15 and at most 60 seconds.
+The table assumes the jitter range of `0.1`. The short end of each range is a draw close to `0.1`, and the long end is a draw of `0`. The buffer is 30 seconds. Each range is the time left before the SDK's expiry at the refresh point, when the first attempt starts. A failed first attempt gets a refresh retry at half the remaining time, unless that point falls inside the cutoff, which is the usable lifetime divided by 20, at least 15 and at most 60 seconds.
 
 | Token lifetime | Ratio `0.8` (default) | Ratio `0.5` | Refresh retry after a failed first attempt, at the default ratio |
 | --- | --- | --- | --- |
@@ -147,7 +147,7 @@ The table assumes the fixed jitter (0.1) and a buffer of 30 seconds. Each range 
 | 10 minutes | 57 s to 1 min 54 s | 3 min 48 s to 4 min 45 s | Yes |
 | 5 minutes | 27 s to 54 s | 1 min 48 s to 2 min 15 s | Depends on the jitter |
 
-With the defaults, a token of 180 seconds (3 minutes) or less gets one attempt, and a token of 330 seconds (5.5 minutes) or more has room for a second one. Between the two it depends on the jitter. These figures count from the moment the first attempt fails, so an attempt that takes long to fail leaves less room.
+With the defaults, a token of 180 seconds (3 minutes) or less gets one attempt, and a token of 330 seconds (5.5 minutes) or more has room for a second one. Between the two it depends on the jitter. The jitter draw never reaches `0.1`. At exactly `0.1`, a token of 330 to 1,230 seconds would have its refresh retry due exactly on the cutoff, and none is made. These figures count from the moment the first attempt fails, so an attempt that takes long to fail leaves less room.
 
 For a 5-minute token the SDK makes about one token request every 3 minutes 36 seconds to 4 minutes 3 seconds. Today JS, Python, Java and .NET make one on every API call. After a failed refresh, the cutoff of a 5-minute token is 15 seconds, so about 89 out of 100 tokens get a refresh retry, depending on the jitter. To give every 5-minute token a refresh retry, lower the ratio, for example to `0.7`. **_This will be noted explicitly in the README.md of each SDK._**
 
@@ -162,7 +162,7 @@ When a token exchange returns a token with lifetime `T`, and its response arrive
 
 - `buffer = min(30 seconds, T / 2)` and `usableLifetime = T - buffer`.
 - `expiresAt = receivedAt + usableLifetime`.
-- `refreshAt = receivedAt + usableLifetime * effectiveRatio`, where `effectiveRatio = tokenRefreshRatio + random(0, jitterRange)` is sampled once per token and `jitterRange = min(0.1, 0.9 - tokenRefreshRatio)`.
+- `refreshAt = receivedAt + usableLifetime * effectiveRatio`, where `effectiveRatio = tokenRefreshRatio + jitter`. The `jitter` is drawn once per token from `[0, jitterRange)` (`0` included, `jitterRange` never reached), and `jitterRange = min(0.1, 0.9 - tokenRefreshRatio)`.
 - `ageGuard = min(5 minutes, usableLifetime / 2)`.
 - `cutoff = max(15 seconds, min(60 seconds, usableLifetime / 20))`, used only to decide whether a refresh retry is made.
 - The lifetime comes only from `expires_in` in the token exchange response, and the SDK does not decode the access token or read its `exp` claim, even when the token is a JWT. OAuth treats an access token as opaque to the client ([RFC 6749, section 1.4](https://datatracker.ietf.org/doc/html/rfc6749#section-1.4)), and the JWT access-token profile says the client must not inspect it ([RFC 9068, section 6](https://datatracker.ietf.org/doc/html/rfc9068#section-6)). Reading `exp` was considered and rejected ([Unresolved question 5](#unresolved-questions)), and [Prior Art](#prior-art) has a survey.
@@ -422,7 +422,7 @@ Every SDK covers these with a clock and a source of randomness that the test con
 <summary>Cross-SDK test scenarios</summary>
 
 1. Before the refresh point, calls use the cached token and make no token request. At the refresh point, the call returns at once with the current token and one background exchange starts. Later calls use the new token.
-2. The refresh point is sampled once per token and lies inside the jitter range.
+2. The refresh point is sampled once per token and lies in `[ratio, ratio + jitterRange)` of the usable lifetime.
 3. The buffer is `min(30, expires_in / 2)` seconds. A token with `expires_in` of 3600, 60 and 20 gets a buffer of 30, 30 and 10 seconds, a usable lifetime of 3570, 30 and 10 seconds, and an age guard of 300, 15 and 5 seconds.
 4. Expiry is measured from when the SDK received the token response, not from when it sent the request. With a token request that takes 5 seconds and `expires_in` of 3600, `expiresAt` is 3570 seconds after the response arrived.
 5. A background refresh fails while the token is valid. No call fails, and the next attempt is at half the remaining time. After a failed refresh, no refresh retry starts inside the cutoff, even if it fell due outside it and the first call after it arrives inside it, and calls keep using the token until it expires. A first attempt that a call reaches only inside the cutoff still starts.
@@ -455,7 +455,7 @@ Every SDK covers these with a clock and a source of randomness that the test con
 32. A request through the API executor with streaming follows the same `401` recovery as other streamed calls (see test 30).
 33. The test clock is set back to before a token's `receivedAt`. A `401` discards it, a new token is fetched and the request is resent once, as in test 13.
 34. The cutoff comes from the token's usable lifetime, as `max(15, min(60, usable lifetime / 20))` seconds, with no rounding. A usable lifetime of 100, 270, 777 and 1200 or more gives a cutoff of 15, 15, 38.85 and 60 seconds.
-35. A token with `expires_in` of 330 gets a refresh retry after a failed first attempt for every draw of the jitter, and one with `expires_in` of 180 never does. A refresh retry that is due with exactly the cutoff left before expiry is not made, and one that is due with a little more than the cutoff left is.
+35. At the default ratio of `0.8`, for every jitter draw in `[0, 0.1)`, including one just under `0.1`, a token with `expires_in` of 330 gets a refresh retry after a failed first refresh, and one with `expires_in` of 180 never does. A refresh retry that is due with exactly the cutoff left before expiry is not made, and one that is due with a little more than the cutoff left is.
 
 </details>
 
