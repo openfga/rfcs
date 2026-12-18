@@ -215,6 +215,9 @@ A failure is a network error, a timeout, or an error response from the token end
 
 The behaviour described as one language-neutral block.
 
+<details>
+<summary>The pseudocode that all five SDKs follow</summary>
+
 ```
 // Client credentials only. Kept per client:
 //   token     { accessToken, receivedAt, refreshAt, expiresAt, ageGuard, cutoff, isRetry }. Empty until the first
@@ -374,6 +377,8 @@ discardIfPastAgeGuard(accessToken):
         token = empty
         return true
 ```
+
+</details>
 
 ## Concurrency rules
 
