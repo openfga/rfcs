@@ -5,6 +5,7 @@
 - Author(s): [@cluelessno1](https://github.com/cluelessno1)
 - Status: Approved
 - RFC Pull Request: https://github.com/openfga/rfcs/pull/42
+- Implementation Issues: [openfga/sdk-generator#763](https://github.com/openfga/sdk-generator/issues/763)
 - Relevant Issues: [openfga/java-sdk#388](https://github.com/openfga/java-sdk/issues/388), [openfga/java-sdk#389](https://github.com/openfga/java-sdk/pull/389), [openfga/openfga#3435](https://github.com/openfga/openfga/issues/3435), [openfga/sdk-generator#755](https://github.com/openfga/sdk-generator/issues/755)
 - Supersedes: N/A
 
